@@ -13,7 +13,7 @@ var clay = new Clay(clayConfig, function () {
       if (item) item.hide();
     }
   });
-});
+}, { autoHandleEvents: false });
 
 // The phone keeps the long history the watch has no room for (the watch stores
 // only the last 20 sessions) and computes the 7/30-day trends from it. The
@@ -234,9 +234,19 @@ Pebble.addEventListener('ready', function () {
   console.log('cairn: pkjs ready');
 });
 
-// Clay handles showConfiguration itself; webviewclosed only has to coerce the
-// select strings to numbers and convert the custom rhythm from whole seconds
-// (what the sliders offer) to the tenths the watch stores.
+// Clay's own event handlers are off (autoHandleEvents: false): left on, Clay
+// sends the raw settings to the watch at the same moment as the message below,
+// and the watch drops one of the two as busy. So this file opens the page and
+// sends the settings itself. Clay's page needs the watch info for the
+// heart-rate toggle above.
+Pebble.addEventListener('showConfiguration', function () {
+  clay.meta.activeWatchInfo = Pebble.getActiveWatchInfo && Pebble.getActiveWatchInfo();
+  Pebble.openURL(clay.generateUrl());
+});
+
+// webviewclosed coerces the select strings to numbers and converts the custom
+// rhythm from whole seconds (what the sliders offer) to the tenths the watch
+// stores.
 Pebble.addEventListener('webviewclosed', function (e) {
   if (!e || !e.response) return;
   var settings = clay.getSettings(e.response, false);

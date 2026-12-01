@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.3.3
+
+- **Saving settings works every time.** The settings page sent your choices to
+  the watch twice at once, and the watch could drop the converted copy. Only
+  the converted copy is sent now.
+
 ## 1.3.2
 
 - **Quiet sessions by default.** The breath sounds during a session are a
