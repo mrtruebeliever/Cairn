@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.4.1
+
+- **A new icon** in the app menu: round pebbles under the moon. It also looks right in the
+  Dark Mode of the watch.
+
 ## 1.4.0
 
 - **A moonlit shore.** The cairn is built of nine pebbles that each have their

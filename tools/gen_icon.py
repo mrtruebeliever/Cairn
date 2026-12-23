@@ -1,12 +1,11 @@
 #!/usr/bin/env python3
-"""Generates Cairn's launcher menu icon: four pixel pebbles stacked on a brass
-shore, dark and light grey alternating under an Icterine top stone (the
-app's accent), drawn like draw_cairn() in src/c/art.c.
+"""Generates Cairn's launcher menu icon: four round pebbles stacked on the
+shore, under a crescent moon.
 
-The launcher draws menu icons in four greys (black, dark grey, light grey,
-white) on white, so the icon is crisp pixel art in Pebble palette colours
-chosen for their grey level, with every part outlined in black; pale colours
-without an outline would vanish.
+The launcher draws menu icons in four greys, and in Dark Mode as their negative
+(black and white swap, the two greys swap). So the icon is a line drawing:
+black outlines, pebbles in turn dark grey and open (transparent), and no
+highlights or shadows, which would swap places.
 
 Output:
   resources/images/menu_icon.png   25x25 on transparent
@@ -18,104 +17,52 @@ import os
 from PIL import Image
 
 N = 25
-PAL = {
-    "K": (0x00, 0x00, 0x00), "W": (0xFF, 0xFF, 0xFF), "L": (0xAA, 0xAA, 0xAA),
-    "D": (0x55, 0x55, 0x55), "R": (0xFF, 0x00, 0x00), "r": (0xAA, 0x00, 0x00),
-    "o": (0xFF, 0x55, 0x55), "Y": (0xFF, 0xFF, 0x00), "y": (0xFF, 0xAA, 0x00),
-    "i": (0xFF, 0xFF, 0x55), "A": (0xAA, 0xAA, 0x55), "a": (0x55, 0x55, 0x00),
-    "S": (0xFF, 0xAA, 0x55), "s": (0xFF, 0x55, 0x00), "N": (0xAA, 0x55, 0x00),
-    "n": (0x55, 0x00, 0x00), "b": (0x00, 0x00, 0x55), "B": (0x00, 0x55, 0xAA),
-    "c": (0x00, 0x55, 0xFF), "C": (0xAA, 0xFF, 0xFF), "E": (0x00, 0xFF, 0xAA),
-    "e": (0x00, 0xAA, 0x55), "p": (0x00, 0x55, 0x00), "M": (0x55, 0xAA, 0x00),
-    "Z": (0xAA, 0xFF, 0x55), "T": (0xAA, 0xFF, 0xAA), "m": (0xAA, 0x00, 0xAA),
-    "P": (0x00, 0xAA, 0x00), "G": (0x55, 0xAA, 0xAA), "g": (0x00, 0x55, 0x55),
-}
+K, D, OPEN = (0, 0, 0, 255), (85, 85, 85, 255), (0, 0, 0, 0)
+
+# left x, top y, width, height, fill; the bottom pebble first. Each rests on the
+# outline of the one below.
+PEBBLES = [
+    (1, 16, 21, 8, D),
+    (4, 11, 17, 6, OPEN),
+    (5, 6, 12, 6, D),
+    (8, 2, 8, 5, OPEN),
+]
+CORNER = {8: [5, 3, 1, 0, 0, 1, 2, 4], 6: [3, 1, 0, 0, 1, 3], 5: [2, 1, 0, 1, 2]}   # inset per row
+MOON = [
+    "..##...",
+    "...##..",
+    "...###.",
+    "...###.",
+    "#.####.",
+    "#####..",
+    ".###...",
+]
+MOON_AT = (18, 0)
 
 
-def disc(cx, cy, r):
-    return {(x, y) for y in range(N) for x in range(N) if (x - cx) ** 2 + (y - cy) ** 2 <= r * r}
-
-
-def ell(cx, cy, rx, ry):
-    return {(x, y) for y in range(N) for x in range(N)
-            if ((x - cx) / rx) ** 2 + ((y - cy) / ry) ** 2 <= 1}
-
-
-def rect(x0, y0, x1, y1):
-    return {(x, y) for y in range(y0, y1 + 1) for x in range(x0, x1 + 1)}
-
-
-def part(g, cells, shade, diag=False):
-    nb = [(1, 0), (-1, 0), (0, 1), (0, -1)] + ([(1, 1), (-1, -1), (1, -1), (-1, 1)] if diag else [])
-    for (x, y) in cells:
-        for dx, dy in nb:
-            p = (x + dx, y + dy)
-            if p not in cells and 0 <= p[0] < N and 0 <= p[1] < N:
-                g[p[1]][p[0]] = "K"
-    for (x, y) in cells:
-        if 0 <= x < N and 0 <= y < N:
-            g[y][x] = shade(x, y) if callable(shade) else shade
-
-
-def new():
-    return [["."] * N for _ in range(N)]
-
-
-def to_img(g):
-    img = Image.new("RGBA", (N, N), (0, 0, 0, 0))
-    for y in range(N):
-        for x in range(N):
-            if g[y][x] != ".":
-                img.putpixel((x, y), PAL[g[y][x]] + (255,))
-    return img
-
-
-
-# Pixel pebbles, as drawn in the app (src/c/art.c): an outline, a highlight on
-# the upper left, a shadow from the lower right. Six rows each, resting on one
-# another with their outlines sharing two rows.
-STONE_IN = [2, 1, 0, 0, 1, 2]
-INK = {            # highlight, body, shadow -- grey levels kept apart for the launcher
-    "light": ("W", "L", "D"),
-    "dark": ("L", "D", "K"),
-    "glow": ("W", "i", "A"),
-}
-
-
-def stone(g, x, y, w, ink):
-    hi, base, shade = INK[ink]
-    sh = len(STONE_IN)
-    for r in range(sh):
-        l, rt = x + STONE_IN[r], x + w - 1 - STONE_IN[r]
-        for xx in range(l, rt + 1):
-            g[y + r][xx] = "K"
-        if r in (0, sh - 1):
-            continue
-        il = x + 1 + max(STONE_IN[r - 1], STONE_IN[r], STONE_IN[r + 1])
-        ir = x + w - 2 - max(STONE_IN[r - 1], STONE_IN[r], STONE_IN[r + 1])
-        for xx in range(il, ir + 1):
-            if r == 1:
-                g[y + r][xx] = hi if xx < il + (ir - il) * 2 // 3 + 1 else base
-            elif r >= sh - 2:
-                g[y + r][xx] = shade if xx >= (il + ir) // 2 else base
-            else:
-                g[y + r][xx] = base
+def pebble(x0, y0, w, h):
+    return {(x, y0 + r) for r, i in enumerate(CORNER[h]) for x in range(x0 + i, x0 + w - i)}
 
 
 def art():
-    g = new()
-    # shore
-    part(g, rect(0, 22, 24, 23), lambda x, y: "A" if y == 22 else "a")
-    # four stones, widest at the bottom, a pixel off-centre each
-    for i, (w, ink, dx) in enumerate([(23, "dark", 0), (19, "light", 1),
-                                      (15, "dark", -1), (11, "glow", 0)]):
-        stone(g, (N - w) // 2 + dx, 16 - 4 * i, w, ink)
-    return g
+    im = Image.new("RGBA", (N, N), OPEN)
+    for x0, y0, w, h, fill in PEBBLES:
+        o = pebble(x0, y0, w, h)
+        for x, y in o:
+            inside = all((x + a, y + b) in o for a, b in ((1, 0), (-1, 0), (0, 1), (0, -1)))
+            im.putpixel((x, y), fill if inside else K)
+    for y, row in enumerate(MOON):
+        for x, c in enumerate(row):
+            if c == "#":
+                im.putpixel((MOON_AT[0] + x, MOON_AT[1] + y), K)
+    for x in range(N):
+        im.putpixel((x, 23), K)
+    return im
 
 
 def main():
     os.makedirs("resources/images", exist_ok=True)
-    to_img(art()).save("resources/images/menu_icon.png")
+    art().save("resources/images/menu_icon.png")
     print("wrote resources/images/menu_icon.png (25x25)")
 
 
