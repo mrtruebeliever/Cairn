@@ -48,3 +48,7 @@ const char *i18n_get_system_locale(void);
 #define TRIG_MAX_RATIO 0xffff
 int32_t sin_lookup(int32_t angle);
 int32_t cos_lookup(int32_t angle);
+
+#ifndef ARRAY_LENGTH
+#define ARRAY_LENGTH(a) (sizeof(a) / sizeof((a)[0]))
+#endif

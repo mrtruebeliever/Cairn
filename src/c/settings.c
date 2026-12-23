@@ -52,12 +52,12 @@ void settings_load(void) {
   g_set.haptics_on = persist_exists(PERSIST_HAPTICS_ON)
                        ? persist_read_bool(PERSIST_HAPTICS_ON) : true;
 
-  // Off by default: on a Time 2 every sound ends in a tick when the firmware
-  // cuts the amplifier (see sfx.c), and a tick every few seconds is the
-  // opposite of calming. The vibration carries the phases; the sounds that
-  // frame a session (open, result, badge, reminder) still follow Sound.
-  g_set.phase_sound = persist_exists(PERSIST_PHASE_SOUND)
-                        ? persist_read_bool(PERSIST_PHASE_SOUND) : false;
+  // Off by default: the vibration carries the phases. The sounds that frame a
+  // session (open, result, badge, reminder) follow Sound either way. Up to 1.3.3
+  // this was a switch, and on meant a short sound per phase.
+  bool was_on = persist_exists(PERSIST_PHASE_SOUND) && persist_read_bool(PERSIST_PHASE_SOUND);
+  int breath = read_int_or(PERSIST_BREATH_SOUND, was_on ? BREATH_SHORT : BREATH_OFF);
+  g_set.breath_sound = breath < 0 || breath >= NUM_BREATH_SOUNDS ? BREATH_OFF : breath;
 
   g_set.bl_mode = read_int_or(PERSIST_BL_MODE, BL_TIMED);
   if (g_set.bl_mode < 0 || g_set.bl_mode >= NUM_BL_MODES) g_set.bl_mode = BL_TIMED;
@@ -102,9 +102,9 @@ void settings_set_haptics(bool on) {
   persist_write_bool(PERSIST_HAPTICS_ON, on);
 }
 
-void settings_set_phase_sound(bool on) {
-  g_set.phase_sound = on;
-  persist_write_bool(PERSIST_PHASE_SOUND, on);
+void settings_set_breath_sound(int mode) {
+  g_set.breath_sound = mode < 0 ? BREATH_OFF : mode % NUM_BREATH_SOUNDS;
+  persist_write_int(PERSIST_BREATH_SOUND, g_set.breath_sound);
 }
 
 void settings_set_backlight(int8_t mode) {

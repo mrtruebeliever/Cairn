@@ -1,51 +1,13 @@
 #include "sfx.h"
+#include "music.h"
 #include "settings.h"
 
 #define SFX_N(a) (sizeof(a) / sizeof((a)[0]))
-#define SI SpeakerWaveformSine
 
-// Cues are PCM samples where it matters -- the breathing phases and the singing
-// bowl (see below) -- and short sine phrases for the small stuff. A note has no envelope
-// -- it starts and stops at full level -- so softness is made the way a synth
-// without envelopes makes it: the same note repeated in segments whose velocity
-// ramps up and back down, which turns a flat beep into a swell.
-//
-// The pitches sit between A4 (440 Hz) and A5. Lower sounds calmer on paper, but
-// a watch speaker barely moves air below ~400 Hz — an earlier attempt at
-// 175-300 Hz was inaudible on the wrist.
-//
-// MIDI: 60 = C4, 69 = A4 (440 Hz). Velocity is a per-note volume (0-127);
-// velocity 0 would mean "use the volume passed to speaker_play_notes", but
-// these tables shape their own envelope, so play() scales the velocities by the
-// Sound level instead.
-
-// Opening the app: a small chime that rises and fades out.
-static const SpeakerNote SFX_OPEN[] = {
-  {69, SI, 100, 45, 0}, {74, SI, 100, 70, 0}, {81, SI, 140, 60, 0},
-  {81, SI, 200, 25, 0},
-};
-// Session finished: a resolve that lands and rings out.
-static const SpeakerNote SFX_DONE[] = {
-  {67, SI, 110, 50, 0}, {71, SI, 110, 70, 0}, {74, SI, 120, 85, 0},
-  {79, SI, 150, 65, 0}, {79, SI, 220, 25, 0},
-};
-static const SpeakerNote SFX_BADGE[] = {
-  {76, SI, 90, 65, 0}, {83, SI, 90, 85, 0}, {88, SI, 140, 70, 0},
-  {88, SI, 180, 28, 0},
-};
-// Short and unmistakable: this is also the sample the Sound row plays, so it
-// has to be obvious at a glance which level you just picked.
-static const SpeakerNote SFX_OK[] = {
-  {72, SI, 70, 70, 0}, {79, SI, 110, 90, 0}, {79, SI, 90, 30, 0},
-};
-static const SpeakerNote SFX_NO[] = {
-  {62, SI, 90, 70, 0}, {57, SI, 140, 60, 0}, {57, SI, 110, 22, 0},
-};
-
-// Master volume per Sound level (Off/Soft/Normal/Loud), as a percentage of each
-// cue's own tuning — so Loud is the tables above, played as written.
-static const uint8_t SND_VOL[4] = {0, 40, 70, 100};
-#define MAX_CUE_NOTES 8
+// Volume per Sound level (Off/Soft/Normal/Loud). This goes to the speaker as it
+// is; the tones keep their own velocities at every level. They used to be
+// scaled as well, which counted the setting twice and left Soft nearly mute.
+static const uint8_t SND_VOL[4] = {0, 40, 68, 95};
 
 // The level a cue plays at right now, or 0 when it must stay silent.
 static uint8_t sound_level(void) {
@@ -67,27 +29,153 @@ static uint8_t sound_level(void) {
 #endif
 }
 
-static void play(const SpeakerNote *notes, uint32_t count) {
-  uint8_t level = sound_level();
-  if (!level) return;
-  if (count > MAX_CUE_NOTES) count = MAX_CUE_NOTES;
+// ---------------------------------------------------------------------------
+// The player: one stream of samples at a time, made by the synthesizer in
+// music.c. The firmware buffers a quarter of a second of it and keeps another
+// eighth in hand, which is what a busy moment on screen may take at most.
+//
+// On a Time 2 every sound ends in a faint tick, when the firmware cuts the
+// amplifier's power. So a session is a single stream from beginning to end,
+// silences included.
+// ---------------------------------------------------------------------------
+typedef struct { uint16_t at; uint8_t midi, velocity; uint16_t ring; } Tone;
 
-  // Nothing else is touched: no speaker_get_status, no speaker_stop, no
-  // streaming, and cues are short enough not to overlap.
-  SpeakerNote scaled[MAX_CUE_NOTES];
-  for (uint32_t i = 0; i < count; i++) {
-    scaled[i] = notes[i];
-    uint16_t v = (uint16_t)notes[i].velocity * level / 100;
-    scaled[i].velocity = (uint8_t)(v ? v : 1);   // 0 would mean "global volume"
-  }
-  speaker_play_notes(scaled, count, level);
+#define PUMP_MS     30
+#define EAGER_MS    5           // at first, until the firmware has all it can hold
+#define BLOCKS      8           // rendered at a time
+#define RETRY_MS    500
+#define FADE_MS     160         // a little more than synth_fade() takes
+#define LEAD_MS     800         // more than the firmware can have in hand
+#define REST_MS     1000        // silence at the end, for a next sound to follow
+
+typedef struct {
+  Synth synth;
+  int16_t out[BLOCKS * SYNTH_BLOCK];
+  uint32_t len, pos;            // bytes in out, and how many the speaker has taken
+  uint8_t level;
+  bool is_music;
+  bool closing;                 // fading out
+  uint32_t at, end;             // ms rendered, and when to stop; a cue's, or the fade's
+  Music music;
+  const Tone *tones;
+  int count, next;
+  uint8_t bowl;                 // velocity
+  uint16_t rings, again;
+} Player;
+
+static Player *s_player;
+#ifndef CAIRN_MUTE
+static AppTimer *s_pump_timer;
+#endif
+
+// Stops whatever sounds, at once.
+static void hush(void) {
+#ifndef CAIRN_MUTE
+  if (s_pump_timer) app_timer_cancel(s_pump_timer);
+  s_pump_timer = NULL;
+  free(s_player);
+  s_player = NULL;
+  if (speaker_get_status() != SpeakerStatusIdle) speaker_stop();
+#endif
 }
+
+#ifndef CAIRN_MUTE
+#define BOWL_NOTE 69
+static void strike(Player *p) {
+  if (p->synth.strike) {
+    synth_bowl(&p->synth, p->bowl, p->rings);
+    return;
+  }
+  // No memory for the real one.
+  synth_ring(&p->synth, BOWL_NOTE, p->bowl * 3 / 4, p->rings * 3 / 4);
+  synth_ring(&p->synth, BOWL_NOTE + 17, p->bowl / 4, 700);
+}
+
+static void render(Player *p) {
+  for (int i = 0; i < BLOCKS; i++, p->at += SYNTH_BLOCK * 1000 / SYNTH_RATE) {
+    int16_t *out = p->out + i * SYNTH_BLOCK;
+    if (!p->is_music && p->at + FADE_MS >= p->end) synth_fade(&p->synth, true);
+    if (p->is_music) {
+      music_render(&p->music, &p->synth, out);
+      if (p->closing) synth_fade(&p->synth, true);
+      continue;
+    }
+    if (p->bowl && (p->at == 0 || (p->again && p->at == p->again))) strike(p);
+    while (p->next < p->count && p->tones[p->next].at <= p->at) {
+      const Tone *t = &p->tones[p->next++];
+      synth_ring(&p->synth, t->midi, t->velocity, t->ring);
+    }
+    synth_render(&p->synth, 0, 0, out);
+  }
+  p->pos = 0;
+  p->len = sizeof(p->out);
+}
+
+// Hands the speaker what it can take, then comes back for more.
+static void pump(void *context) {
+  s_pump_timer = NULL;
+  Player *p = s_player;
+  if (!p) return;
+  if (speaker_get_status() == SpeakerStatusIdle) {   // something more urgent took the speaker
+    free(p);
+    s_player = NULL;
+    return;
+  }
+  while (true) {
+    if (p->pos == p->len) {
+      if (p->end && p->at >= p->end) {
+        speaker_stream_close();                      // what it has still plays
+        free(p);
+        s_player = NULL;
+        return;
+      }
+      render(p);
+    }
+    uint32_t want = p->len - p->pos;
+    uint32_t took = speaker_stream_write((const uint8_t *)p->out + p->pos, want);
+    p->pos += took;
+    if (took < want) break;
+  }
+  s_pump_timer = app_timer_register(p->at < 450 ? EAGER_MS : PUMP_MS, pump, NULL);
+}
+#endif
+
+// A player with the speaker open, or NULL when there must be no sound. Fill it
+// in and call pump().
+static Player *open_player(const int8_t *bowl) {
+#ifdef CAIRN_MUTE
+  return NULL;
+#else
+  uint8_t level = sound_level();
+  if (!level) return NULL;
+  hush();
+  s_player = malloc(sizeof(Player));
+  if (!s_player) return NULL;
+  memset(s_player, 0, sizeof(Player));
+  synth_init(&s_player->synth, bowl);
+  s_player->level = level;
+  if (!speaker_stream_open(SpeakerPcmFormat_16kHz_16bit, level)) {
+    free(s_player);
+    s_player = NULL;
+  }
+  return s_player;
+#endif
+}
+
+static void start(void) {
+#ifndef CAIRN_MUTE
+  pump(NULL);
+#endif
+}
+
+// ---------------------------------------------------------------------------
+// Vibrations
+// ---------------------------------------------------------------------------
 
 // Phase haptics differ per phase so the pattern is recognizable eyes-closed:
 // a short tap to breathe in, two light ticks to hold, a long pull to breathe
-// out. They are the main cue now that the breath sounds are off by default, so
-// in and out are kept far apart in length -- 60 ms against 140 ms was too close
-// to tell apart on the wrist.
+// out. In and out are kept far apart in length -- 60 ms against 140 ms was too
+// close to tell apart on the wrist.
 static void vibe(const uint32_t *segments, uint32_t count) {
   if (!g_set.haptics_on) return;
   VibePattern pat = {.durations = segments, .num_segments = count};
@@ -101,260 +189,154 @@ static const uint32_t VIB_OUT[]  = {300};
 static const uint32_t VIB_SAMPLE[] = {45, 700, 300};
 static const uint32_t VIB_DONE[] = {90, 120, 90, 120, 220};
 
-// The breathing phases are samples from tools/gen_sfx.py rather than notes: a
-// note cannot fade, so a short phase note lands as a click, and a long swell of
-// notes is a lot to queue every few seconds. Each sample carries its own
-// envelope and is played at its base pitch, so what the script generates is
-// what you hear -- a warm tone gliding up over a faint breath of air (in), one
-// soft bell (hold), the tone drawing back down (out).
-//
-// They play from the phase machine's timer callback. An earlier build of this
-// app froze the watch and restarted PebbleOS doing that (streamed PCM, then a
-// five-note phrase); firmware 4.40 fixed a reboot when the system task queue
-// filled during speaker refill, and a one-note-per-phase run on a Time 2 then
-// went clean (docs/phase-tone-test.md). PebbleDiver and PBL-7 play
-// speaker_play_tracks() from their game timers on the same watch.
-//
-// The samples are read from flash once, when the session window opens, into a
-// buffer each, and only played from RAM after that. Reloading one into a shared
-// buffer at the phase change -- the first version -- blanked the screen for a
-// moment on a Time 2 and the sound never came: a flash read under a playing
-// speaker and a full-screen redraw is more than the watch does cleanly.
-//
-// The three together are about 25 KB, more than the Pebble 2 Duo (flint) can
-// spare, so there they share one buffer sized for the longest and are loaded at
-// the phase change after all; on the other platforms that path never runs.
-//
-// On a Time 2 each sound ends in a faint tick: the firmware's audio_stop() cuts
-// the amplifier's power the moment the pipeline has drained, with no ramp
-// (drivers/speaker/sf32lb52/audio.c in PebbleOS). Nothing in the sample
-// changes that -- it already ends in silence.
-//
-// The firmware reads the sample while it plays, so a cue that comes while the
-// previous one is still sounding -- custom patterns allow 0.5 s phases -- stays
-// haptic rather than touching a buffer that is being played.
-#define PHASE_BASE 72   // MIDI note that plays a sample unshifted
-#define PCM_BYTES_PER_MS 16
-#define HEAP_MARGIN 16384
+void cue_phase_in(void)     { vibe(VIB_IN, SFX_N(VIB_IN)); }
+void cue_phase_hold(void)   { vibe(VIB_HOLD, SFX_N(VIB_HOLD)); }
+void cue_phase_out(void)    { vibe(VIB_OUT, SFX_N(VIB_OUT)); }
+void cue_phase_sample(void) { vibe(VIB_SAMPLE, SFX_N(VIB_SAMPLE)); }
+void cue_session_done(void) { vibe(VIB_DONE, SFX_N(VIB_DONE)); }
 
-enum { PS_IN, PS_HOLD, PS_OUT, PS_COUNT };
-static const uint32_t PHASE_RES[PS_COUNT] = {
-  RESOURCE_ID_SFX_BREATH_IN, RESOURCE_ID_SFX_BREATH_HOLD, RESOURCE_ID_SFX_BREATH_OUT,
-};
-static SpeakerSample s_phase_smp[PS_COUNT];
-static bool s_phase_prepared;
-static uint8_t *s_shared_buf;     // flint fallback: one buffer for all three
-static uint32_t s_shared_cap;
-static int s_shared_loaded = -1;  // phase in the shared buffer
-static uint64_t s_phase_busy_until;
+// ---------------------------------------------------------------------------
+// The breath sounds of a session
+// ---------------------------------------------------------------------------
+static Music s_session;
+static bool s_in_session;
+static uint32_t s_retry_at;       // refused: not again before then
 
-static uint64_t now_ms(void) {
-  time_t s;
-  uint16_t ms;
-  time_ms(&s, &ms);
-  return (uint64_t)s * 1000 + ms;
+void sfx_music_start(const uint32_t phase_ms[4], uint32_t total_ms) {
+  s_in_session = g_set.breath_sound != BREATH_OFF;
+  if (!s_in_session) return;
+  s_session = (Music){.kind = g_set.breath_sound, .last_note = total_ms > 1500 ? total_ms - 1500 : 0, .total = total_ms};
+  memcpy(s_session.phase_ms, phase_ms, sizeof(s_session.phase_ms));
+  s_retry_at = 0;
 }
 
-static uint32_t load_into(uint8_t *buf, uint32_t cap, int phase) {
-  return (uint32_t)resource_load(resource_get_handle(PHASE_RES[phase]), buf, cap);
-}
-
-void sfx_phase_prepare(void) {
-  // Breath sounds off: keep the 25 KB for the screens.
-  if (s_phase_prepared || !g_set.phase_sound) return;
-  s_phase_prepared = true;
-  uint32_t size[PS_COUNT], total = 0, cap = 0;
-  for (int i = 0; i < PS_COUNT; i++) {
-    size[i] = (uint32_t)resource_size(resource_get_handle(PHASE_RES[i]));
-    total += size[i];
-    if (size[i] > cap) cap = size[i];
-    s_phase_smp[i] = (SpeakerSample){NULL, 0, SpeakerPcmFormat_16kHz_8bit, PHASE_BASE, false};
-  }
-  // All kept for the life of the app; skipped if it would leave the screens short.
-  if (heap_bytes_free() >= total + HEAP_MARGIN) {
-    for (int i = 0; i < PS_COUNT; i++) {
-      uint8_t *buf = malloc(size[i]);
-      if (!buf) continue;
-      s_phase_smp[i].num_bytes = load_into(buf, size[i], i);
-      s_phase_smp[i].data = buf;
-    }
-  } else if (heap_bytes_free() >= cap + HEAP_MARGIN / 4) {
-    s_shared_buf = malloc(cap);
-    s_shared_cap = s_shared_buf ? cap : 0;
-  }
-}
-
-static void play_phase(int phase) {
-  if (!g_set.phase_sound) return;
+void sfx_music_poll(uint32_t elapsed) {
+  if (!s_in_session) return;
   uint8_t level = sound_level();
-  if (!level) return;
-  uint64_t now = now_ms();
-  if (now < s_phase_busy_until) return;
-  sfx_phase_prepare();
-  SpeakerSample *smp = &s_phase_smp[phase];
-  if (!smp->data && s_shared_buf) {
-    if (s_shared_loaded != phase) {
-      uint32_t n = load_into(s_shared_buf, s_shared_cap, phase);
-      s_shared_loaded = n ? phase : -1;
-      for (int i = 0; i < PS_COUNT; i++) s_phase_smp[i].data = NULL;
-      if (!n) return;
-      smp->num_bytes = n;
+  Player *p = s_player;
+  if (p && p->is_music && !p->closing) {
+    if (!level) {
+      sfx_music_stop();
+      return;
     }
-    smp->data = s_shared_buf;
+    if (level != p->level) speaker_set_volume(p->level = level);
+    // The picture and the sound run on their own clocks. Only when the sound
+    // ran dry, or the picture stood still, are they put side by side again.
+    if (p->music.at < elapsed || p->music.at > elapsed + LEAD_MS) music_seek(&p->music, &p->synth, elapsed);
+    return;
   }
-  if (!smp->data || !smp->num_bytes) return;
-  uint16_t dur = (uint16_t)(smp->num_bytes / PCM_BYTES_PER_MS);
-  SpeakerNote note = {
-    .midi_note = PHASE_BASE,
-    .waveform = SpeakerWaveformSine,   // ignored: the sample is the voice
-    .duration_ms = dur,
-    .velocity = (uint8_t)(127 * level / 100),
-  };
-  SpeakerTrack track = {.notes = &note, .num_notes = 1, .sample = smp};
-  if (speaker_play_tracks(&track, 1, level)) s_phase_busy_until = now + dur + 50;
+  if (!level || elapsed < s_retry_at || elapsed >= s_session.last_note) return;
+  p = open_player(NULL);
+  if (!p) {
+    s_retry_at = elapsed + RETRY_MS;
+    return;
+  }
+  p->is_music = true;
+  p->music = s_session;
+  music_seek(&p->music, &p->synth, elapsed);
+  start();
 }
 
-bool sfx_phase_sounding(void) {
-  return s_phase_busy_until && now_ms() < s_phase_busy_until;
+// Fades out, over what the speaker still has in hand and a little more.
+void sfx_music_stop(void) {
+  Player *p = s_player;
+  if (!p || !p->is_music || p->closing) return;
+  p->closing = true;
+  p->end = p->at + REST_MS;
 }
 
-void cue_phase_in(void) {
-  vibe(VIB_IN, SFX_N(VIB_IN));
-  play_phase(PS_IN);
+void sfx_music_end(void) {
+  if (!s_in_session) return;
+  sfx_music_stop();
+  s_in_session = false;
 }
-void cue_phase_hold(void) {
-  vibe(VIB_HOLD, SFX_N(VIB_HOLD));
-  play_phase(PS_HOLD);
-}
-void cue_phase_out(void) {
-  vibe(VIB_OUT, SFX_N(VIB_OUT));
-  play_phase(PS_OUT);
+
+void cue_music_sample(void) {
+  if (sound_level()) hush();      // the previous choice may still be playing
+  if (g_set.breath_sound == BREATH_OFF) return;
+  Player *p = open_player(NULL);
+  if (!p) return;
+  p->is_music = true;
+  p->music = (Music){.kind = g_set.breath_sound, .phase_ms = {2200, 0, 2200, 0}, .last_note = 4300, .total = 6000};
+  p->end = 6300;
+  music_seek(&p->music, &p->synth, 0);
+  start();
 }
 
 // ---------------------------------------------------------------------------
-// The singing bowl: one generated sample (tools/gen_sfx.py), struck at a few
-// pitches for the moments that frame a session -- opening the app, the result,
-// a badge, the daily reminder. A bowl rings out slowly, which is the sound a
-// breathing app should end on; the sine phrases it replaces (still below as the
-// fallback) were bright little chimes.
+// The singing bowl: a strike and half a second of ring, which repeats while it
+// dies away (tools/gen_sfx.py). Struck for the moments that frame a session --
+// opening the app, the result, a badge, the daily reminder.
 //
-// Loaded on first use and kept, like the phase samples. 14 KB is more than the
-// Pebble 2 Duo (flint) can spare next to them, so there the phrases play.
+// 16 KB, loaded on first use and kept. That is more than the Pebble 2 Duo
+// (flint) can spare, so there the same moments get ringing sine tones.
 // ---------------------------------------------------------------------------
-#define BOWL_BASE 69    // A4: the note that plays the sample as recorded (900 ms)
+#define HEAP_MARGIN 9000
 
-static SpeakerSample s_bowl = {NULL, 0, SpeakerPcmFormat_16kHz_8bit, BOWL_BASE, false};
+static int8_t *s_bowl;
 static bool s_bowl_tried;
 
 static bool bowl_ready(void) {
+#if defined(PBL_COLOR)      // the 2 Duo does not carry the sample
   if (!s_bowl_tried) {
     s_bowl_tried = true;
     ResHandle h = resource_get_handle(RESOURCE_ID_SFX_BOWL);
     size_t size = resource_size(h);
-    if (heap_bytes_free() >= size + HEAP_MARGIN) {
-      uint8_t *buf = malloc(size);
-      if (buf) {
-        s_bowl.num_bytes = (uint32_t)resource_load(h, buf, size);
-        s_bowl.data = buf;
-      }
+    if (size == 2 * BOWL_BYTES && heap_bytes_free() >= size + HEAP_MARGIN) {
+      s_bowl = malloc(size);
+      if (s_bowl) resource_load(h, (uint8_t *)s_bowl, size);
     }
   }
-  return s_bowl.data && s_bowl.num_bytes;
+#else
+  s_bowl_tried = true;
+#endif
+  return s_bowl != NULL;
 }
 
-static void scale_notes(SpeakerNote *dst, const SpeakerNote *src, uint32_t n, uint8_t level) {
-  for (uint32_t i = 0; i < n; i++) {
-    dst[i] = src[i];
-    if (!src[i].velocity) continue;   // a rest
-    uint16_t v = (uint16_t)src[i].velocity * level / 100;
-    dst[i].velocity = (uint8_t)(v ? v : 1);
-  }
+// Tones in the order they start, over `ms` in all. The array must stay around.
+static void play(const Tone *tones, int count, uint32_t ms) {
+  Player *p = open_player(NULL);
+  if (!p) return;
+  p->tones = tones;
+  p->count = count;
+  p->end = ms;
+  start();
 }
 
-// Strikes the bowl (`strikes`, played on the sample) with an optional sine
-// voice over it. Returns false when there is no bowl to strike, so the caller
-// can fall back to its phrase; true also when the cue is meant to be silent.
-static bool play_bowl(const SpeakerNote *strikes, uint32_t ns,
-                      const SpeakerNote *voice, uint32_t nv) {
-  uint8_t level = sound_level();
-  if (!level) return true;
-  if (!bowl_ready()) return false;
-  if (ns > MAX_CUE_NOTES) ns = MAX_CUE_NOTES;
-  if (nv > MAX_CUE_NOTES) nv = MAX_CUE_NOTES;
-  SpeakerNote a[MAX_CUE_NOTES], b[MAX_CUE_NOTES];
-  scale_notes(a, strikes, ns, level);
-  scale_notes(b, voice, nv, level);
-  SpeakerTrack tracks[2] = {
-    {.notes = a, .num_notes = ns, .sample = &s_bowl},
-    {.notes = b, .num_notes = nv, .sample = NULL},
-  };
-  speaker_play_tracks(tracks, nv ? 2 : 1, level);
-  return true;
+// The bowl struck at `velocity`, ringing for `ms`, and struck again after
+// `again` ms if that is not 0; soft tones over it.
+static void bowl(uint8_t velocity, uint16_t ms, uint16_t again, const Tone *tones, int count) {
+  if (!sound_level()) return;
+  hush();
+  Player *p = open_player(bowl_ready() ? s_bowl : NULL);
+  if (!p) return;
+  p->tones = tones;
+  p->count = count;
+  p->end = ms + again + 1000;
+  p->bowl = velocity;
+  p->rings = ms;
+  p->again = again;
+  start();
 }
 
-// A note on the bowl lasts until the sample runs out, which is shorter the
-// higher it is struck: 900 ms at A4, so ~757 ms at C5 and ~1010 ms at G4.
-#define REST(ms) {0, SI, (ms), 0, 0}
-// Opening: one soft strike.
-static const SpeakerNote BOWL_OPEN[] = {{72, SI, 757, 100, 0}};
-// A finished session: a lower, longer strike, with a faint high shimmer
-// coming in as it rings.
-static const SpeakerNote BOWL_DONE[] = {{67, SI, 1010, 110, 0}};
-static const SpeakerNote BOWL_DONE_SHIMMER[] = {
-  REST(220), {88, SI, 160, 26, 0}, {88, SI, 220, 12, 0},
-  REST(60), {91, SI, 160, 18, 0}, {91, SI, 200, 8, 0},
-};
-// A badge: struck higher, with a small sparkle on top.
-static const SpeakerNote BOWL_BADGE[] = {{76, SI, 600, 110, 0}};
-static const SpeakerNote BOWL_BADGE_SPARKLE[] = {
-  REST(90), {95, SI, 70, 30, 0}, {100, SI, 90, 24, 0}, {100, SI, 160, 10, 0},
-};
-// The daily reminder: two strikes, the second lower and left to ring.
-static const SpeakerNote BOWL_REMIND[] = {{72, SI, 520, 100, 0}, {67, SI, 1010, 110, 0}};
-
-// No vibration on open — the watch was just woken by hand.
+// Opening: one soft strike. No vibration -- the watch was just woken by hand.
 void cue_app_open(void) {
-  if (!play_bowl(BOWL_OPEN, SFX_N(BOWL_OPEN), NULL, 0)) play(SFX_OPEN, SFX_N(SFX_OPEN));
+  static const Tone T[] = {{260, 81, 16, 1300}};
+  bowl(62, 2500, 0, T, SFX_N(T));
 }
 
-// Haptic only; the chime that closes a session is played by the result screen
-// as it appears.
-void cue_session_done(void) { vibe(VIB_DONE, SFX_N(VIB_DONE)); }
-
-// The speaker turns away a new cue while one is still sounding, and the result
-// screen can appear while the last phase sound is ringing out. So the bowl
-// waits for the speaker, briefly, rather than being dropped.
-#define CHIME_POLL_MS 100
-#define CHIME_MAX_TRIES 15
-
-static void result_chime_try(void *data) {
-  int tries = (int)(intptr_t)data;
-  if (speaker_get_status() != SpeakerStatusIdle && tries < CHIME_MAX_TRIES) {
-    app_timer_register(CHIME_POLL_MS, result_chime_try, (void *)(intptr_t)(tries + 1));
-    return;
-  }
-  if (!play_bowl(BOWL_DONE, SFX_N(BOWL_DONE), BOWL_DONE_SHIMMER, SFX_N(BOWL_DONE_SHIMMER))) {
-    play(SFX_DONE, SFX_N(SFX_DONE));
-  }
+// A finished session: a full strike left to ring out, with a slow chord of open
+// fifths climbing out of it.
+void cue_result_chime(void) {
+  static const Tone T[] = {{240, 76, 34, 2200}, {620, 81, 30, 2400}, {1050, 88, 24, 2400}, {1550, 93, 14, 2200}};
+  bowl(84, 5000, 0, T, SFX_N(T));
 }
 
-void cue_result_chime(void) { result_chime_try((void *)(intptr_t)0); }
-
-// Shown on the result screen too, so it waits for the speaker the same way.
-static void badge_try(void *data) {
-  int tries = (int)(intptr_t)data;
-  if (speaker_get_status() != SpeakerStatusIdle && tries < CHIME_MAX_TRIES) {
-    app_timer_register(CHIME_POLL_MS, badge_try, (void *)(intptr_t)(tries + 1));
-    return;
-  }
-  if (!play_bowl(BOWL_BADGE, SFX_N(BOWL_BADGE), BOWL_BADGE_SPARKLE, SFX_N(BOWL_BADGE_SPARKLE))) {
-    play(SFX_BADGE, SFX_N(SFX_BADGE));
-  }
-}
-
+// A badge: the same bowl with a quick run of sparks over it.
 void cue_badge(void) {
+  static const Tone T[] = {{90, 81, 40, 500}, {200, 86, 40, 500}, {310, 88, 40, 600}, {430, 93, 38, 1600}};
   if (g_set.haptics_on) vibes_double_pulse();
-  badge_try((void *)(intptr_t)0);
+  bowl(74, 3500, 0, T, SFX_N(T));
 }
 
 // The reminder always vibrates -- that is the reminder -- whatever the phase
@@ -363,18 +345,27 @@ void cue_reminder(void) {
   static const uint32_t VIB_REMIND[] = {120, 220, 120};
   VibePattern pat = {.durations = VIB_REMIND, .num_segments = SFX_N(VIB_REMIND)};
   vibes_enqueue_custom_pattern(pat);
-  if (!play_bowl(BOWL_REMIND, SFX_N(BOWL_REMIND), NULL, 0)) play(SFX_OPEN, SFX_N(SFX_OPEN));
+  bowl(80, 4000, 1500, NULL, 0);
 }
+
+// ---------------------------------------------------------------------------
+// Small cues: one or two short bells.
+// ---------------------------------------------------------------------------
+
+// Short and unmistakable: this is also the sample the Sound row plays, so it
+// has to be obvious which level you just picked.
+void cue_sample(void) {
+  static const Tone T[] = {{0, 76, 60, 420}, {110, 81, 62, 700}};
+  play(T, 2, 1300);
+}
+
 void cue_confirm(void) {
   if (g_set.haptics_on) vibes_short_pulse();
-  play(SFX_OK, SFX_N(SFX_OK));
+  cue_sample();
 }
 
 void cue_deny(void) {
+  static const Tone T[] = {{0, 74, 56, 320}, {130, 69, 56, 560}};
   if (g_set.haptics_on) vibes_double_pulse();
-  play(SFX_NO, SFX_N(SFX_NO));
+  play(T, 2, 1300);
 }
-
-void cue_sample(void) { play(SFX_OK, SFX_N(SFX_OK)); }
-
-void cue_phase_sample(void) { vibe(VIB_SAMPLE, SFX_N(VIB_SAMPLE)); }

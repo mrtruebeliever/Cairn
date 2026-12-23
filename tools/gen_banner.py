@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""Generates Cairn's appstore art as pixel art, in the style of the app's own
-stones and water (src/c/art.c) and of the PebbleDiver / PBL-7 art: drawn on a
-small canvas and scaled up with NEAREST so it stays crisp.
+"""Generates Cairn's appstore art as pixel art: the banner with the app's own
+stones (gen_stones.py) and moonlit shore, the icons with simpler ones that still
+read when small. Drawn on a small canvas and scaled up with NEAREST so it stays
+crisp.
 
 Output:
-  store/banner-720x320.png   180x80 canvas, x4
+  store/banner-720x320.png   360x160 canvas, x2
   store/icon-80.png          40x40 canvas, x2
   store/icon-144.png         36x36 canvas, x4
 
@@ -13,7 +14,9 @@ Run from the project root (needs Pillow):  python3 tools/gen_banner.py
 import math
 import os
 
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image, ImageChops, ImageDraw, ImageFont
+
+import gen_stones
 
 W, H = 180, 80
 SCALE = 4
@@ -32,10 +35,6 @@ C = {
     "G": (0x55, 0xAA, 0xAA),                            # CadetBlue: wet stone
 }
 
-SURFACE = 58          # mean waterline
-BAND_TOP_H = 9        # the sunlit layer, scaled down from the app's 22 px
-
-
 def put(img, x, y, c):
     if 0 <= x < img.width and 0 <= y < img.height:
         img.putpixel((x, y), C[c])
@@ -44,49 +43,6 @@ def put(img, x, y, c):
 def row(img, x0, x1, y, c):
     for x in range(x0, x1 + 1):
         put(img, x, y, c)
-
-
-def wave_y(x, phase=0.0):
-    a = math.sin(phase + x * 2 * math.pi / 47)
-    b = math.sin(-phase * 1.5 + x * 2 * math.pi / 21)
-    return SURFACE + round(a * 2 + b * 1)
-
-
-def sky(img):
-    for y in range(H):
-        row(img, 0, W - 1, y, "K")
-    # Stars: single pixels, and two small crosses.
-    for x, y, c in ((92, 4, "L"), (100, 30, "W"), (124, 3, "L"), (150, 8, "L"),
-                    (171, 16, "W"), (102, 26, "D"), (160, 30, "L"), (84, 18, "D"),
-                    (138, 22, "D"), (176, 4, "L")):
-        put(img, x, y, c)
-    for cx, cy in ((116, 20), (166, 24)):
-        put(img, cx, cy, "W")
-        for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1)):
-            put(img, cx + dx, cy + dy, "D")
-    # A crescent moon, outlined like the stones.
-    mx, my, r = 119, 11, 6
-    for y in range(my - r - 1, my + r + 2):
-        for x in range(mx - r - 1, mx + r + 2):
-            d = (x - mx) ** 2 + (y - my) ** 2
-            bite = (x - mx - 3) ** 2 + (y - my + 2) ** 2
-            if d <= r * r and bite > (r - 1) ** 2:
-                put(img, x, y, "i" if d < (r - 2) ** 2 or x < mx - 2 else "A")
-
-
-def shore(img):
-    """Limestone shore rising out of the water on the right, cairn on top."""
-    top = {}
-    for x in range(110, W):
-        t = 49 + max(0, (126 - x)) // 2
-        top[x] = t
-    for x, t in top.items():
-        put(img, x, t, "K")
-        for y in range(t + 1, SURFACE + 4):
-            c = "a" if (x * 5 + y * 3) % 11 == 0 else "A"
-            if y == t + 1 and x % 3:
-                c = "W" if x % 7 == 0 else "A"
-            put(img, x, y, c)
 
 
 # Stones as in art.c: an inset table per row, outline, highlight upper left,
@@ -144,54 +100,6 @@ def stone(img, x, y, w, i, ink, flip=False, every_other=False, tbl=STONE_IN):
                 put(img, il + 3 + (i * 7) % (span - 6), yy, shade)
 
 
-CAIRN_X = 148
-CAIRN_BASE = 49
-CAIRN = [(30, "light"), (25, "dark"), (21, "light"), (16, "dark"), (12, "glow")]
-JITTER = [0, 1, -1, 1, 0]
-
-
-def cairn(img):
-    for i, (w, ink) in enumerate(CAIRN):
-        # Each stone rests on the one below: their outlines share a row.
-        y = CAIRN_BASE - (i + 1) * (SH - 1)
-        stone(img, CAIRN_X - w // 2 + JITTER[i], y, w, i, ink)
-
-
-def water(img):
-    flat = SURFACE + 3
-    seam = flat + BAND_TOP_H
-    for x in range(W):
-        wy = wave_y(x)
-        for y in range(wy, H):
-            put(img, x, y, "T" if y < seam else "g")
-    # The cairn's reflection, washed out and broken into every other row.
-    for i, (w, _) in enumerate(CAIRN):
-        y = SURFACE + 3 + i * (SH - 1)
-        if y + SH < H:
-            stone(img, CAIRN_X - w // 2 + JITTER[i], y, w, i, "wet", flip=True, every_other=True)
-    # Glints: two rows, the second narrower.
-    for x, dy, w in ((6, 2, 5), (40, 2, 3), (78, 2, 4), (102, 2, 3), (22, 5, 3),
-                     (58, 5, 5), (92, 5, 3), (176, 3, 3), (12, 7, 3), (66, 7, 3)):
-        row(img, x, x + w - 1, flat + dy, "C")
-        row(img, x + 1, x + w - 2, flat + dy + 1, "C")
-    # Stepped seam into the deep.
-    for x in range(-10, W, 10):
-        row(img, x + 3, x + 5, seam - 2, "g")
-        row(img, x + 1, x + 7, seam - 1, "g")
-        row(img, x + 8, x + 10, seam, "T")
-    # Light streaks in the deep.
-    for x, dy, w in ((8, 3, 8), (52, 3, 5), (96, 4, 9), (30, 7, 6), (74, 8, 7), (118, 6, 5),
-                     (14, 10, 5), (60, 11, 8)):
-        row(img, x, x + w - 1, seam + dy, "T")
-    # Foam crest, unbroken.
-    prev = wave_y(0)
-    for x in range(W):
-        wy = wave_y(x)
-        for y in range(min(wy, prev) - 1, max(wy, prev)):
-            put(img, x, y, "C")
-        prev = wy
-
-
 def text(img, xy, s, size, fill, shade=None, shadow=(0x00, 0x55, 0x55)):
     """Thresholded bold text with a black outline and a drop shadow."""
     f = ImageFont.truetype(FONT, size)
@@ -215,15 +123,122 @@ def text(img, xy, s, size, fill, shade=None, shadow=(0x00, 0x55, 0x55)):
         put(img, x, y, c)
 
 
+# ---------------------------------------------------------------------------
+# The banner: the home screen's moonlit shore (src/c/scene.c), wide.
+# ---------------------------------------------------------------------------
+BW, BH, BSCALE = 360, 160, 2
+SHORE = 118
+CAIRN_X, MOON = 284, (229, 32)
+RGB = [((c >> 16) & 255, (c >> 8) & 255, c & 255) for _, c in gen_stones.PALETTE]
+P = gen_stones.P
+BAYER = gen_stones.BAYER
+
+
+def ridge(x, seed, height):
+    turn = 2 * math.pi / 65536
+    v = (math.sin((x * 260 + seed * 9000) * turn) * 5 + math.sin((x * 710 + seed * 21000) * turn) * 3
+         + math.sin((x * 1730 + seed * 5000) * turn))
+    return height + int(v * height / 14)
+
+
+def still_picture():
+    """The scene above the water, as palette numbers."""
+    sky = ("NIGHT", "NAVY", "NAVY", "COBALT", "COBALT")
+    pic = [[P["NIGHT"]] * BW for _ in range(BH)]
+    for x in range(BW):
+        far, near = SHORE - ridge(x, 1, 46), SHORE - ridge(x, 4, 25)
+        for y in range(SHORE):
+            odd = (x ^ y) & 1
+            if y >= near:
+                c = "PINE" if y < near + 5 or (y < near + 11 and odd) else "NAVY"
+            elif y >= far:
+                c = "DUSK" if y < far + 2 or (y < far + 7 and odd) else "COBALT"
+            else:
+                t = y * 48 // SHORE
+                c = sky[t // 16 + (t % 16 > BAYER[y & 3][x & 3])]
+            pic[y][x] = P[c]
+    r, haze, (mx, my) = 13, 7, MOON
+    for y in range(-r - haze, r + haze + 1):
+        for x in range(-r - haze, r + haze + 1):
+            d = x * x + y * y
+            if d <= r * r:
+                crater = ((x - 4) ** 2 + (y + 4) ** 2 <= 10 or (x + 5) ** 2 + (y - 4) ** 2 <= 6
+                          or (x - 4) ** 2 + (y - 7) ** 2 <= 4)
+                c = "SAND" if crater else "WHITE" if (x + 3) ** 2 + (y + 3) ** 2 <= r * r / 3 else "PALE"
+                pic[my + y][mx + x] = P[c]
+            elif (d - r * r) * 16 // ((r + haze) ** 2 - r * r) < 13 - BAYER[(my + y) & 3][(mx + x) & 3]:
+                pic[my + y][mx + x] = P["COBALT"]
+    bottom = SHORE + 3
+    for n, (w, h, rock, lean, extra) in enumerate(gen_stones.STONES):
+        for y, line in enumerate(gen_stones.stone(n, w, h, rock, extra)):
+            for x, c in enumerate(line):
+                if c:
+                    pic[bottom - h + y][CAIRN_X - w // 2 + lean + x] = c
+        bottom -= h - 3
+    return pic
+
+
+def wet(c, y):
+    """A colour mirrored in the water, darker and bluer the nearer it comes."""
+    r, g, b = RGB[c]
+    keep = max(0.0, 0.62 - y * 0.013)
+    return tuple(int(v * keep + w * (1 - keep)) for v, w in zip((r, g, b), (0, 0x22, 0x55)))
+
+
+def snap(rgb, x, y):
+    """To the watch's 64 colours, dithered."""
+    t = (BAYER[y & 3][x & 3] + 0.5) / 16
+    return tuple(min(3, int(v / 85 + t * 0.98)) * 85 for v in rgb)
+
+
 def banner():
-    img = Image.new("RGB", (W, H))
-    sky(img)
-    shore(img)
-    cairn(img)
-    water(img)
-    text(img, (6, 2), "CAIRN", 28, "C", "T")
-    text(img, (8, 35), "Breathe with the tide.", 7, "W", shadow=(0, 0, 0))
-    text(img, (8, 44), "Every session lays a stone.", 7, "i", shadow=(0, 0, 0))
+    pic = still_picture()
+    img = Image.new("RGB", (BW, BH))
+    water = SHORE + 5
+    for y in range(water):
+        for x in range(BW):
+            img.putpixel((x, y), RGB[pic[y][x]])
+    half = 96
+    for y in range(SHORE, water + 2):
+        for x in range(BW):
+            if pic[y][x] == P["NIGHT"]:
+                img.putpixel((x, y), RGB[P["NAVY"]])
+        for x in range(CAIRN_X - half, min(BW, CAIRN_X + half)):
+            edge = half - abs(x - CAIRN_X)
+            if pic[y][x] == P["NIGHT"] and not (edge < 16 and edge < BAYER[y & 3][x & 3]):
+                k = y - SHORE
+                img.putpixel((x, y), (255, 255, 170) if k == 0 else (170, 170, 85) if k < 3 else (85, 85, 0))
+    for y in range(water + 2, BH):
+        d = y - water
+        shift = int(math.sin(y * 0.5) * (d + 10) / 14)
+        for x in range(BW):
+            img.putpixel((x, y), snap(wet(pic[max(0, SHORE - d * 5 // 4)][min(BW - 1, max(0, x + shift))], d), x, y))
+    d = ImageDraw.Draw(img)
+    # The moon's road, and stray glints beside it.
+    for i in range(12):
+        y, w = water + 5 + i * 3, 9 + (i * 7) % 8
+        d.line([(MOON[0] - w // 2 + (i * 5) % 5 - 2, y), (MOON[0] + w // 2, y)],
+               fill=(255, 255, 170) if i < 4 else (170, 170, 170) if i < 8 else (85, 85, 170))
+        x = (i * 89 + 30) % BW
+        d.line([(x, y + 1), (x + 5 + i % 4, y + 1)], fill=(85, 170, 170) if i < 5 else (0, 85, 170))
+    for x in range(0, BW, 2):
+        y = water + 1 + round(math.sin(x * 0.04) * 1.5 + math.sin(x * 0.144))
+        d.line([(x, y), (x + 1, y)], fill=(170, 255, 255))
+        if x % 6 < 3:
+            d.line([(x, y + 1), (x + 1, y + 1)], fill=(85, 170, 170))
+    for i in range(46):
+        x, y = (i * 83 + 17) % BW, 4 + (i * 47) % 66
+        if pic[y][x] not in (P["NIGHT"], P["NAVY"]) or (x < 186 and 10 < y < 92):
+            continue
+        img.putpixel((x, y), (255, 255, 255) if i % 5 == 0 else (170, 170, 170) if i % 3 else (85, 85, 85))
+
+    # The words, on the small canvas so their pixels are twice as large.
+    words = Image.new("RGB", (W, H), (255, 0, 255))
+    text(words, (6, 5), "CAIRN", 28, "C", "T")
+    big = words.resize((BW, BH), Image.NEAREST)
+    blank = Image.new("RGB", big.size, (255, 0, 255))
+    img.paste(big, (0, 0), ImageChops.difference(big, blank).convert("L").point(lambda v: 255 if v else 0))
+    text(img, (16, 78), "Breathe with the tide.", 13, "W", shadow=(0, 0, 0))
     return img
 
 
@@ -272,7 +287,7 @@ def main():
     root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     store = os.path.join(root, "store")
     out = os.path.join(store, "banner-720x320.png")
-    banner().resize((W * SCALE, H * SCALE), Image.NEAREST).save(out)
+    banner().resize((BW * BSCALE, BH * BSCALE), Image.NEAREST).save(out)
     print("wrote", out)
     icon(40).resize((80, 80), Image.NEAREST).save(os.path.join(store, "icon-80.png"))
     icon(36).resize((144, 144), Image.NEAREST).save(os.path.join(store, "icon-144.png"))

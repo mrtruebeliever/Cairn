@@ -4,6 +4,7 @@
 #include "backlight.h"
 #include "home_window.h"
 #include "i18n.h"
+#include "scene.h"
 #include "sfx.h"
 #include "stats.h"
 #include <string.h>
@@ -15,11 +16,9 @@ static uint32_t s_fresh;
 static int8_t s_badge_page;     // index into the fresh badges, -1 = summary
 static GBitmap *s_badge_bmp;    // medal art for s_badge_page, NULL on the summary
 static AppTimer *s_anim_timer;
-static int8_t s_stones_shown;
-static int8_t s_glow_ticks;
-
-#define GROW_MS 600
-#define GLOW_MS 220
+static bool s_anim;             // the stone is on its way, or still shining
+static bool s_landed;
+static uint64_t s_anim_start;
 
 static int next_fresh_badge(int from) {
   for (int b = from; b < NUM_BADGES; b++) {
@@ -45,21 +44,90 @@ static void badge_bitmap_load(int badge) {
 }
 
 // ---------------------------------------------------------------------------
-// Cairn growth animation: the new stone lands a beat after the screen appears,
-// then the top stone flashes a few times.
+// The new stone: it drops a beat after the summary appears, hops twice, throws
+// up a little dust and shines for a moment. The bowl is struck as it lands.
 // ---------------------------------------------------------------------------
-static void glow_tick(void *data) {
+#define FRAME_MS  33
+#define WAIT_MS   450
+#define FALL_MS   430
+#define FALL_PX   96
+#define DUST_MS   420
+#define SHINE_MS  1500
+// Hops after the landing: how long, how high.
+static const struct { uint16_t ms; uint8_t px; } HOPS[] = {{190, 7}, {110, 2}};
+
+static uint32_t anim_ms(void) {
+  time_t s;
+  uint16_t ms;
+  time_ms(&s, &ms);
+  uint64_t now = (uint64_t)s * 1000 + ms;
+  if (!s_anim_start) s_anim_start = now;
+  return (uint32_t)(now - s_anim_start);
+}
+
+// How far the new stone is above its place; -1 while it is still out of sight.
+static int16_t stone_lift(uint32_t t) {
+  if (!s_anim) return 0;
+  if (t < WAIT_MS) return -1;
+  t -= WAIT_MS;
+  if (t < FALL_MS) return FALL_PX - (int16_t)(FALL_PX * (t * t / FALL_MS) / FALL_MS);
+  t -= FALL_MS;
+  for (unsigned i = 0; i < ARRAY_LENGTH(HOPS); i++) {
+    if (t < HOPS[i].ms) return (int16_t)(4 * HOPS[i].px * t * (HOPS[i].ms - t) / (HOPS[i].ms * HOPS[i].ms));
+    t -= HOPS[i].ms;
+  }
+  return 0;
+}
+
+static void anim_tick(void *data) {
   s_anim_timer = NULL;
-  if (--s_glow_ticks > 0) s_anim_timer = app_timer_register(GLOW_MS, glow_tick, NULL);
+  uint32_t t = anim_ms();
+  if (!s_landed && t >= WAIT_MS + FALL_MS) {
+    s_landed = true;
+    // After a badge its own bowl is still ringing: leave it.
+    if (!s_fresh) cue_result_chime();
+  }
+  s_anim = t < WAIT_MS + FALL_MS + SHINE_MS;
+  if (s_anim) s_anim_timer = app_timer_register(FRAME_MS, anim_tick, NULL);
   layer_mark_dirty(s_lay);
 }
 
-static void grow_tick(void *data) {
-  s_anim_timer = NULL;
-  s_stones_shown = stats_cairn_stones();
-  s_glow_ticks = 6;
-  s_anim_timer = app_timer_register(GLOW_MS, glow_tick, NULL);
-  layer_mark_dirty(s_lay);
+static void start_anim(void) {
+  s_anim = true;
+  s_landed = false;
+  s_anim_start = 0;
+  anim_ms();
+  if (!s_anim_timer) s_anim_timer = app_timer_register(FRAME_MS, anim_tick, NULL);
+}
+
+// The cairn with its newest stone, standing at (cx, base) in the layer. Only its
+// top is shown when it is tall, so the newest stone is always the one that falls.
+static void draw_growing_cairn(GContext *ctx, int16_t cx, int16_t base) {
+  const int stones = stats_cairn_stones();
+  const uint32_t t = anim_ms();
+  const int16_t lift = stone_lift(t);
+  const int32_t since = (int32_t)t - WAIT_MS - FALL_MS;      // the landing
+  const bool shine = s_anim ? since >= 0 : g_stats.streak >= 7;
+#if defined(PBL_COLOR)
+  const int show = 4, from = stones > show ? stones - show : 0;
+  GPoint at = layer_get_frame(s_lay).origin;
+  graphics_context_set_fill_color(ctx, COL_SAND);
+  graphics_fill_rect(ctx, GRect(cx - 38, base - 1, 76, 2), 0, GCornerNone);
+  scene_draw_stones(ctx, at.x + cx, at.y + base + 1, from, lift < 0 ? stones - 1 : stones,
+                    lift < 0 ? 0 : lift, shine && lift >= 0);
+#else
+  const int show = 3, n = stones > show ? show : stones;
+  draw_cairn(ctx, GPoint(cx, base), (lift < 0 || since < 0) && s_anim ? n - 1 : n, 32, shine);
+#endif
+  if (!s_anim || since < 0 || since >= DUST_MS) return;
+  // Dust, thrown out sideways and settling, from under the stone that landed.
+  int16_t y = base - PBL_IF_COLOR_ELSE(stones > 3 ? 45 : stones * 14 - 10, 11 * (stones > 3 ? 2 : stones - 1));
+  graphics_context_set_fill_color(ctx, since < DUST_MS / 2 ? COL_TEXT : COL_DIM);
+  for (int i = 0; i < 8; i++) {
+    int32_t out = 12 + since * (10 + i * 5 % 14) / DUST_MS, up = 4 * (3 + i % 3) * since * (DUST_MS - since) / (DUST_MS * DUST_MS);
+    int16_t size = since < DUST_MS / 3 ? 2 : 1;
+    graphics_fill_rect(ctx, GRect(cx + (i & 1 ? out : -out), y - (int16_t)up - i % 3, size, size), 0, GCornerNone);
+  }
 }
 
 static void stop_anim(void) {
@@ -128,12 +196,8 @@ static void draw_summary(GContext *ctx, GRect b) {
                      GTextOverflowModeTrailingEllipsis, GTextAlignmentLeft, NULL);
 
   // The cairn grows beside the score. The streak has no text line here: the stack
-  // *is* the streak, and Home spells the number out a moment later. Capped at 5
-  // stones so a maxed-out cairn stays clear of the heading.
-  int stones = s_stones_shown;
-  if (stones > BY_SIZE(5, 3)) stones = BY_SIZE(5, 3);
-  draw_cairn(ctx, GPoint(b.size.w - BY_SIZE(36, 26), BY_SIZE(84, 60)), stones, BY_SIZE(40, 32),
-             (s_glow_ticks % 2) == 1);
+  // *is* the streak, and Home spells the number out a moment later.
+  draw_growing_cairn(ctx, b.size.w - BY_SIZE(46, 26), BY_SIZE(84, 60));
 
   // Duration and the heart-rate delta share one full-width line at the larger
   // size. Without a reading the "no heart rate" note sits beside the duration
@@ -205,6 +269,7 @@ static void res_select(ClickRecognizerRef rec, void *ctx) {
     s_badge_page = (int8_t)next;
     badge_bitmap_load(next);
     if (next >= 0) cue_badge();
+    else start_anim();
     layer_mark_dirty(s_lay);
     return;
   }
@@ -239,6 +304,7 @@ static void res_load(Window *window) {
 
 static void res_unload(Window *window) {
   stop_anim();
+  s_anim = false;
   badge_bitmap_load(-1);
   layer_destroy(s_lay);
   s_lay = NULL;
@@ -249,16 +315,9 @@ static void res_unload(Window *window) {
 
 static void res_appear(Window *window) {
   backlight_apply();
-  int final = stats_cairn_stones();
-  s_stones_shown = (int8_t)(final > 0 ? final - 1 : 0);
-  s_glow_ticks = 0;
-  stop_anim();
-  s_anim_timer = app_timer_register(GROW_MS, grow_tick, NULL);
-  // The sound for a finished session lands here rather than in the session's
-  // last tick: a window appearing is an event handler, and that is the only
-  // context this app is allowed to touch the speaker from (see sfx.c).
+  // On the summary the bowl waits for the stone to land.
   if (s_badge_page >= 0) cue_badge();
-  else cue_result_chime();
+  else start_anim();
 }
 
 void result_window_push(const SessionResult *res, uint32_t fresh_badges) {
@@ -273,5 +332,6 @@ void result_window_push(const SessionResult *res, uint32_t fresh_badges) {
   window_set_window_handlers(s_win, (WindowHandlers){
     .load = res_load, .unload = res_unload, .appear = res_appear,
   });
-  window_stack_push(s_win, true);
+  // No slide: see session_window_push.
+  window_stack_push(s_win, false);
 }

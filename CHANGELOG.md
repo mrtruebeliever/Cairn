@@ -1,5 +1,31 @@
 # Changelog
 
+## 1.4.0
+
+- **A moonlit shore.** The cairn is built of nine pebbles that each have their
+  own shape and kind of rock, lit by the moon, with hills behind them and a
+  reflection in the water on the home screen. During a session you see the
+  stones, the sand and the hills through the water, with bubbles rising from
+  the bottom. (The Pebble 2 Duo keeps its black-and-white drawing.)
+- **Smoother.** The scene is written straight to the screen, up to 30 frames a
+  second, and the tide moves by fractions of a pixel instead of whole rows. The
+  breath now follows the clock: a slow frame no longer makes it last longer.
+  The water on the home screen moves as well, and patterns slide in.
+- **The new stone falls.** After a session it drops onto the cairn, bounces and
+  lights up, and the bowl is struck as it lands.
+- **Breath sound: short or music.** Short is three quick notes up as you
+  breathe in, three down as you breathe out and one bell for a hold. Music goes
+  along with you all the way: a line that climbs as you breathe in and comes
+  down as you breathe out, over a soft drone. Still Off by default; choosing one
+  plays a sample.
+- **No more ticks in the sound.** The watch now works out every sound itself, as
+  unbroken waves that swell and fade smoothly, instead of stringing notes
+  together. A session is one stream of sound from beginning to end.
+- **The singing bowl rings for seconds** instead of being cut off after one, and
+  Soft is no longer nearly silent.
+- **Permission with a reason.** The phone says why Cairn would like to read your
+  heart rate.
+
 ## 1.3.3
 
 - **Saving settings works every time.** The settings page sent your choices to

@@ -70,6 +70,7 @@ static const char *TR[NUM_LANGS][NUM_STRS] = {
     "Reminder",
     "Breath sound",
     "A 10-minute session",
+    "Short", "Music",
   },
 
   [L_NL] = {
@@ -138,6 +139,7 @@ static const char *TR[NUM_LANGS][NUM_STRS] = {
     "Herinnering",
     "Ademgeluid",
     "Sessie van 10 minuten",
+    "Kort", "Continu",
   },
 
   [L_FR] = {
@@ -206,6 +208,7 @@ static const char *TR[NUM_LANGS][NUM_STRS] = {
     "Rappel",
     "Son du souffle",
     "Séance de 10 minutes",
+    "Court", "Continu",
   },
 
   [L_DE] = {
@@ -274,6 +277,7 @@ static const char *TR[NUM_LANGS][NUM_STRS] = {
     "Erinnerung",
     "Atemklang",
     "10-Minuten-Sitzung",
+    "Kurz", "Dauernd",
   },
 
   [L_ES] = {
@@ -342,6 +346,7 @@ static const char *TR[NUM_LANGS][NUM_STRS] = {
     "Recordatorio",
     "Sonido resp.",
     "Sesión de 10 minutos",
+    "Corto", "Continuo",
   },
 };
 

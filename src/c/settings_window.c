@@ -120,7 +120,9 @@ static bool row_value(int row, char *buf, size_t len) {
                                                     : S(S_SND_LOUD));
       return true;
     case ROW_PHASE_SOUND:
-      snprintf(buf, len, "%s", g_set.phase_sound ? S(S_ON) : S(S_OFF));
+      snprintf(buf, len, "%s", g_set.breath_sound == BREATH_SHORT ? S(S_BR_SHORT)
+                             : g_set.breath_sound == BREATH_FLOW  ? S(S_BR_FLOW)
+                                                                  : S(S_OFF));
       return true;
     case ROW_HAPTICS:
       snprintf(buf, len, "%s", g_set.haptics_on ? S(S_ON) : S(S_OFF));
@@ -270,7 +272,7 @@ static void settings_update(Layer *layer, GContext *ctx) {
     bool active = true;
     if (i == ROW_SOUND) active = g_set.sound_vol > 0 && !speaker_is_muted();
     // Breath sounds play at the Sound level, so they are dimmed with it.
-    else if (i == ROW_PHASE_SOUND) active = g_set.phase_sound && g_set.sound_vol > 0
+    else if (i == ROW_PHASE_SOUND) active = g_set.breath_sound && g_set.sound_vol > 0
                                             && !speaker_is_muted();
     else if (i == ROW_HAPTICS) active = g_set.haptics_on;
     else if (i == ROW_BACKLIGHT) active = g_set.bl_mode != BL_OFF;
@@ -334,7 +336,8 @@ static void activate_row(void) {
       if (g_set.sound_vol) cue_sample();
       break;
     case ROW_PHASE_SOUND:
-      settings_set_phase_sound(!g_set.phase_sound);
+      settings_set_breath_sound(g_set.breath_sound + 1);
+      cue_music_sample();
       break;
     case ROW_HAPTICS:
       settings_set_haptics(!g_set.haptics_on);

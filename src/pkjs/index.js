@@ -239,7 +239,21 @@ Pebble.addEventListener('ready', function () {
 // and the watch drops one of the two as busy. So this file opens the page and
 // sends the settings itself. Clay's page needs the watch info for the
 // heart-rate toggle above.
+// Up to 1.3.3 Breath sound was a toggle, and Clay still has its true or false
+// stored; the list it is now would show that as an empty choice.
+function breathSoundFromToggle() {
+  try {
+    var saved = JSON.parse(localStorage.getItem('clay-settings') || '{}');
+    if (typeof saved.PHASE_SOUND !== 'boolean') return;
+    saved.PHASE_SOUND = saved.PHASE_SOUND ? '1' : '0';
+    localStorage.setItem('clay-settings', JSON.stringify(saved));
+  } catch (e) {
+    console.log('cairn: saved settings unreadable');
+  }
+}
+
 Pebble.addEventListener('showConfiguration', function () {
+  breathSoundFromToggle();
   clay.meta.activeWatchInfo = Pebble.getActiveWatchInfo && Pebble.getActiveWatchInfo();
   Pebble.openURL(clay.generateUrl());
 });
@@ -267,7 +281,7 @@ Pebble.addEventListener('webviewclosed', function (e) {
     return v ? 1 : 0;
   }
 
-  var simple = ['SETTINGS_PRESET', 'SESSION_LEN', 'SOUND_VOL', 'REMINDER'];
+  var simple = ['SETTINGS_PRESET', 'SESSION_LEN', 'SOUND_VOL', 'PHASE_SOUND', 'REMINDER'];
   for (var i = 0; i < simple.length; i++) {
     var n = num(simple[i]);
     if (n !== null) out[simple[i]] = n;
@@ -277,7 +291,7 @@ Pebble.addEventListener('webviewclosed', function (e) {
     var t = num(tenths[i]);
     if (t !== null) out[tenths[i]] = Math.round(t * 10);
   }
-  var flags = ['HAPTICS_ON', 'PHASE_SOUND', 'SHOW_HR'];
+  var flags = ['HAPTICS_ON', 'SHOW_HR'];
   for (i = 0; i < flags.length; i++) {
     var b = bool(flags[i]);
     if (b !== null) out[flags[i]] = b;

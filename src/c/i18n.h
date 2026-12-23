@@ -80,6 +80,7 @@ enum {
   S_OPT_REMINDER,
   S_OPT_PHASE_SOUND,
   S_BADGE_DEEP_D_NOHR, // Deep calm on a watch without a heart-rate sensor
+  S_BR_SHORT, S_BR_FLOW,   // Breath sound
 
   NUM_STRS
 };

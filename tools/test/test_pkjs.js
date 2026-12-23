@@ -60,7 +60,7 @@ function loadModule() {
   // Expose the internals the tests need without editing index.js itself.
   const code = fs.readFileSync(SRC, 'utf8') +
     '\n;this.__api = {computeTrend, recordSession, resetHistory, computeStreak, ' +
-    'dayNumber, loadHistory, saveHistory, bestPreset, HISTORY_CAP};';
+    'dayNumber, loadHistory, saveHistory, bestPreset, breathSoundFromToggle, HISTORY_CAP};';
   vm.runInContext(code, ctx, {filename: 'index.js'});
   return {api: sandbox.__api, store: store, sandbox: sandbox};
 }
@@ -86,6 +86,23 @@ function withHistory(list) {
   const m = loadModule();
   m.store['cairn_history'] = JSON.stringify(list);
   return m;
+}
+
+// --- settings page ------------------------------------------------------------
+console.log('breath sound: from toggle to list');
+{
+  const m = loadModule();
+  const after = function (saved) {
+    m.store['clay-settings'] = JSON.stringify(saved);
+    m.api.breathSoundFromToggle();
+    return m.store['clay-settings'];
+  };
+  checkEq(after({SOUND_VOL: '2', PHASE_SOUND: true}), '{"SOUND_VOL":"2","PHASE_SOUND":"1"}', 'on becomes short');
+  checkEq(after({PHASE_SOUND: false}), '{"PHASE_SOUND":"0"}', 'off stays off');
+  checkEq(after({PHASE_SOUND: '2'}), '{"PHASE_SOUND":"2"}', 'a list choice is left alone');
+  delete m.store['clay-settings'];
+  m.api.breathSoundFromToggle();
+  checkEq(m.store['clay-settings'], undefined, 'nothing saved yet');
 }
 
 // --- date arithmetic --------------------------------------------------------

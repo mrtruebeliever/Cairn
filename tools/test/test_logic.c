@@ -296,6 +296,19 @@ static void test_settings(void) {
   settings_set_sound(4);
   CHECK_EQ(g_set.sound_vol, 0, "volume wraps");
 
+  // Breath sound: off, short, flowing. Before 1.4.0 it was a switch, and on
+  // meant what is now short.
+  CHECK_EQ(g_set.breath_sound, BREATH_OFF, "breath sound defaults to off");
+  persist_write_bool(PERSIST_PHASE_SOUND, true);
+  settings_load();
+  CHECK_EQ(g_set.breath_sound, BREATH_SHORT, "the old switch becomes short");
+  settings_set_breath_sound(BREATH_FLOW);
+  settings_load();
+  CHECK_EQ(g_set.breath_sound, BREATH_FLOW, "a new choice outranks the old switch");
+  settings_set_breath_sound(BREATH_FLOW + 1);
+  settings_load();
+  CHECK_EQ(g_set.breath_sound, BREATH_OFF, "breath sound wraps");
+
   // Custom rhythm: in/out have a floor, holds may be zero, both ends wrap.
   settings_set_custom(0, 0);
   CHECK_EQ(g_set.custom[0], CUSTOM_MAX, "stepping below the inhale floor wraps to the top");

@@ -26,7 +26,8 @@
 #define PERSIST_HISTORY_COUNT   19
 #define PERSIST_TREND           20  // packed TrendData from the phone
 #define PERSIST_REMINDER        21  // minutes after midnight, -1 = off
-#define PERSIST_PHASE_SOUND     22  // breath sounds during a session
+#define PERSIST_PHASE_SOUND     22  // retired: breath sounds on or off (see settings_load)
+#define PERSIST_BREATH_SOUND    23  // BreathSound
 
 // Only the Pebble Time 2 (emery) has a heart-rate sensor; the Round 2 (gabbro)
 // and the 2 Duo (flint) have none. Without one every heart-rate readout, the
@@ -114,6 +115,17 @@ typedef struct {
   int8_t  sessions_7;
   bool    from_phone;
 } TrendData;
+
+// ---------------------------------------------------------------------------
+// What the speaker does while you breathe. The numbers are stored and sent by
+// the phone: append only.
+// ---------------------------------------------------------------------------
+typedef enum {
+  BREATH_OFF,
+  BREATH_SHORT,    // a few notes at the turn of each phase
+  BREATH_FLOW,     // music that climbs and falls all through the breath
+  NUM_BREATH_SOUNDS
+} BreathSound;
 
 // ---------------------------------------------------------------------------
 // Backlight modes (shared 3-state convention across the projects).

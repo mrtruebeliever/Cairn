@@ -39,6 +39,8 @@ void draw_center(GContext *ctx, const char *text, GFont font,
 // Word-wrapped block of text, left-aligned inside `r`. Returns the height used.
 int16_t draw_wrapped(GContext *ctx, const char *text, GFont font, GRect r, GColor color);
 
+// The black-and-white scenery (flint); the colour screens have scene.h.
+#if !defined(PBL_COLOR)
 // The cairn: `stones` pebbles stacked on a ground line, widest at the bottom.
 // `base` is the centre of the ground line. `glow` highlights the top stone
 // (used for a 7-day streak and during the growth animation).
@@ -51,6 +53,8 @@ void draw_cairn(GContext *ctx, GPoint base, int stones, int max_w, bool glow);
 void draw_cairn_underwater(GContext *ctx, GPoint base, int stones, int max_w,
                            bool glow, int16_t water_y);
 
+#endif
+
 // Trend glyph: dir < 0 down, 0 flat, > 0 up. Pebble fonts have no arrows.
 void draw_trend_arrow(GContext *ctx, GPoint center, int dir, GColor color);
 
@@ -60,6 +64,7 @@ void draw_delta_arrow(GContext *ctx, GPoint center, GColor color);
 // Badge medal, drawn from primitives with a per-badge emblem.
 void draw_badge(GContext *ctx, GPoint center, int radius, int badge, bool unlocked);
 
+#if !defined(PBL_COLOR)
 // The tide. Fills the band between a wavy surface line at `surface_y` and
 // `bottom` with the two depth colours and draws the foam crest on top.
 // `wave_phase` scrolls the wave so the water keeps moving even while the breath
@@ -74,6 +79,8 @@ int16_t tide_flat_y(int16_t surface_y);
 
 // The limestone shore the cairn stands on, spanning the full width at `y`.
 void draw_shore(GContext *ctx, GRect b, int16_t y);
+
+#endif
 
 // A heart, drawn from two lobes and a taper so it scales to any size. `size` is
 // the half-width. Always filled: an outlined version at this scale reads as two

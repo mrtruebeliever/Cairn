@@ -66,7 +66,18 @@
           { "label": "Luid", "value": "3" }
         ]
       },
-      { "type": "toggle", "messageKey": "PHASE_SOUND", "label": "Ademgeluid tijdens sessie", "description": "Een klank bij elke fasewissel, op het niveau van Geluid. Standaard uit: de trilling geeft het ritme al aan.", "defaultValue": false },
+      {
+        "type": "select",
+        "messageKey": "PHASE_SOUND",
+        "label": "Ademgeluid tijdens sessie",
+        "description": "Kort: een paar tonen omhoog bij inademen, omlaag bij uitademen. Continu: rustige muziek die de hele ademhaling mee stijgt en daalt. Allebei op het niveau van Geluid.",
+        "defaultValue": "0",
+        "options": [
+          { "label": "Uit", "value": "0" },
+          { "label": "Kort", "value": "1" },
+          { "label": "Continu", "value": "2" }
+        ]
+      },
       { "type": "toggle", "messageKey": "HAPTICS_ON", "label": "Trilling bij fasewissel", "defaultValue": true },
       { "type": "toggle", "messageKey": "SHOW_HR", "label": "Hartslag tonen", "defaultValue": true }
     ]

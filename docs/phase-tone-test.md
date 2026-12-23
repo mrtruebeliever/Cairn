@@ -117,7 +117,7 @@ system task queue was full during speaker refill, which fits the original
 symptom. Whether the five-note phrase alone would still fail was not tested;
 the next step is a designed cue, not the old one.
 
-**Outcome.** The breathing phases now play designed samples
-(`tools/gen_sfx.py`, `play_phase()` in `src/c/sfx.c`) and the
+**Outcome.** The breathing phases first got designed samples (1.3.0) and since
+1.4.0 one continuous piece of music (`src/c/music.c`), and the
 `CAIRN_PHASE_TONES` flag has been removed. To rerun the original experiment,
 check out a version from before that change.

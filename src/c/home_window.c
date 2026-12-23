@@ -5,6 +5,7 @@
 #include "i18n.h"
 #include "insights_window.h"
 #include "touch_nav.h"
+#include "scene.h"
 #include "session.h"
 #include "settings.h"
 #include "sfx.h"
@@ -15,7 +16,56 @@ static Layer *s_layer;
 static uint8_t s_hr;        // last reading, 0 = nothing yet
 static bool s_hr_possible;  // false in the emulator, which has no sensor
 
-#define SHORE_Y BY_SIZE(130, 100)   // the waterline the cairn stands at on Home
+#define SHORE_Y BY_SIZE(134, 100)   // the waterline the cairn stands at on Home
+
+// --- Animation -----------------------------------------------------------------
+//
+// In colour the water moves, for as long as somebody may be looking: it comes to
+// rest a while after the last button or touch, to spare the battery. A new
+// pattern's name slides in from the side it was asked from, on every watch.
+#define FRAME_MS 40
+#define AWAKE_MS 45000
+#define SLIDE_MS 180
+#define SLIDE_PX 16
+
+static AppTimer *s_timer;
+static uint64_t s_start_ms, s_awake_until, s_slide_at;
+static int8_t s_slide_dir;
+
+static uint64_t now_ms(void) {
+  time_t s;
+  uint16_t ms;
+  time_ms(&s, &ms);
+  return (uint64_t)s * 1000 + ms;
+}
+
+static void frame(void *data) {
+  s_timer = NULL;
+  uint64_t now = now_ms();
+  bool sliding = s_slide_dir && now < s_slide_at + SLIDE_MS;
+  if (!sliding) s_slide_dir = 0;
+  if (sliding || PBL_IF_COLOR_ELSE(now < s_awake_until, false)) {
+    s_timer = app_timer_register(FRAME_MS, frame, NULL);
+  }
+  layer_mark_dirty(s_layer);
+}
+
+static void wake(void) {
+  s_awake_until = now_ms() + AWAKE_MS;
+  if (!s_timer) s_timer = app_timer_register(FRAME_MS, frame, NULL);
+}
+
+static void slide(int8_t dir) {
+  s_slide_dir = dir;
+  s_slide_at = now_ms();
+  wake();
+}
+
+static int16_t slide_offset(void) {
+  int32_t left = SLIDE_MS - (int32_t)(now_ms() - s_slide_at);
+  if (!s_slide_dir || left <= 0 || left > SLIDE_MS) return 0;
+  return (int16_t)(s_slide_dir * SLIDE_PX * left / SLIDE_MS * left / SLIDE_MS);
+}
 
 
 // "55" tenths -> "5.5", "40" -> "4". Whole seconds lose the ".0" so the common
@@ -154,6 +204,25 @@ static void update_proc(Layer *layer, GContext *ctx) {
   graphics_fill_rect(ctx, full, 0, GCornerNone);
 
   char buf[64];
+  SessionRecord last;
+  const bool any = stats_history_get(0, &last);
+
+  // The same shore as the session's, at rest: the streak cairn standing on the
+  // waterline. Capped at 8 stones so a maxed-out cairn never reaches the score
+  // line above it.
+  int stones = stats_cairn_stones();
+  if (stones > BY_SIZE(8, 5)) stones = BY_SIZE(8, 5);
+#if defined(PBL_COLOR)
+  const SceneSpec spec = {
+    .shore = layer_get_frame(layer).origin.y + SHORE_Y, .cx = b.size.w / 2, .stones = stones,
+    .glow = g_stats.streak >= 7, .moon = any,
+  };
+  scene_draw_shore(ctx, &spec, (uint32_t)(now_ms() - s_start_ms));
+#else
+  draw_shore(ctx, full, SHORE_Y);
+  draw_cairn(ctx, GPoint(b.size.w / 2, SHORE_Y), stones, BY_SIZE(64, 48), g_stats.streak >= 7);
+  draw_tide(ctx, full, SHORE_Y + 2, 0, SHORE_Y + 14);
+#endif
 
   // Streak headline.
   if (g_stats.streak > 0) {
@@ -166,19 +235,18 @@ static void update_proc(Layer *layer, GContext *ctx) {
   // Live heart rate in the corner: the sensor is already sampling at 1 Hz, so
   // this shows it warming up before the user even starts a session.
   if (g_set.show_hr && s_hr_possible) {
-    draw_heart(ctx, GPoint(b.size.w - 26, 12), 7, s_hr > 0 ? COL_HR : COL_STONE_DARK);
+    draw_heart(ctx, GPoint(b.size.w - 33, 12), 7, s_hr > 0 ? COL_HR : COL_STONE_DARK);
     if (s_hr > 0) {
       snprintf(buf, sizeof(buf), "%d", (int)s_hr);
       graphics_context_set_text_color(ctx, COL_HR);
-      graphics_draw_text(ctx, buf, f14, GRect(b.size.w - 18, 2, 16, 18),
+      graphics_draw_text(ctx, buf, f14, GRect(b.size.w - 23, 3, 23, 18),
                          GTextOverflowModeTrailingEllipsis, GTextAlignmentLeft, NULL);
     }
   }
 
   // Last session's calm score, or — on a fresh install — a line explaining what
   // the empty patch of ground below is for.
-  SessionRecord last;
-  if (stats_history_get(0, &last)) {
+  if (any) {
     snprintf(buf, sizeof(buf), S(S_HOME_LAST), (int)last.score);
     draw_center(ctx, buf, fsub, BY_SIZE(24, 18), 22, b, COL_DIM);
   } else {
@@ -189,23 +257,15 @@ static void update_proc(Layer *layer, GContext *ctx) {
                        GTextOverflowModeWordWrap, GTextAlignmentCenter, NULL);
   }
 
-  // The same scene as the session screen, at rest: the streak cairn standing on
-  // the shore with the tide out. Capped at 8 stones so a maxed-out cairn never
-  // reaches the score line above it.
-  int stones = stats_cairn_stones();
-  if (stones > BY_SIZE(8, 5)) stones = BY_SIZE(8, 5);
-  draw_shore(ctx, full, SHORE_Y);
-  draw_cairn(ctx, GPoint(b.size.w / 2, SHORE_Y), stones, BY_SIZE(64, 48), g_stats.streak >= 7);
-  draw_tide(ctx, full, SHORE_Y + 2, 0, SHORE_Y + 14);
-
   // Selected pattern and duration.
+  const int16_t dy = slide_offset();
   draw_center(ctx, settings_preset_name(g_set.preset_idx), BY_SIZE(f24b, f18b),
-              BY_SIZE(146, 112), BY_SIZE(30, 22), b, COL_TEXT);
+              BY_SIZE(146, 112) + dy, BY_SIZE(30, 22), b, COL_TEXT);
   char pat[40], mins[16];
   fmt_pattern(pat, sizeof(pat));
   snprintf(mins, sizeof(mins), S(S_MIN_FMT), (int)settings_len_min());
   snprintf(buf, sizeof(buf), "%s  ·  %s", pat, mins);
-  draw_center(ctx, buf, fsub, BY_SIZE(171, 132), BY_SIZE(22, 18), b, COL_VALUE);
+  draw_center(ctx, buf, fsub, BY_SIZE(171, 132) + dy, BY_SIZE(22, 18), b, COL_VALUE);
 
   GRect frame = layer_get_frame(layer);
   draw_button_bar(ctx, full, frame.origin.y, frame.origin.y * 2 + full.size.h);
@@ -239,12 +299,14 @@ static void select_long(ClickRecognizerRef rec, void *ctx) {
 static void up_click(ClickRecognizerRef rec, void *ctx) {
   backlight_touch();
   settings_set_preset((g_set.preset_idx + NUM_PRESETS - 1) % NUM_PRESETS);
+  slide(-1);
   layer_mark_dirty(s_layer);
 }
 
 static void down_click(ClickRecognizerRef rec, void *ctx) {
   backlight_touch();
   settings_set_preset(g_set.preset_idx + 1);
+  slide(1);
   layer_mark_dirty(s_layer);
 }
 
@@ -303,8 +365,15 @@ static void window_unload(Window *window) {
   s_window = NULL;
 }
 
+static void window_disappear(Window *window) {
+  if (s_timer) app_timer_cancel(s_timer);
+  s_timer = NULL;
+}
+
 static void window_appear(Window *window) {
   backlight_apply();
+  if (!s_start_ms) s_start_ms = now_ms();
+  wake();
   HealthServiceAccessibilityMask mask = health_service_metric_accessible(
       HealthMetricHeartRateBPM, time(NULL) - 60, time(NULL));
   s_hr_possible = HAS_HRM && (mask & HealthServiceAccessibilityMaskAvailable) != 0;
@@ -323,6 +392,7 @@ void home_window_push(void) {
       .load = window_load,
       .unload = window_unload,
       .appear = window_appear,
+      .disappear = window_disappear,
     });
   }
   window_stack_push(s_window, true);

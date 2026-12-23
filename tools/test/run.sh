@@ -22,3 +22,9 @@ gcc -std=gnu11 -Wall -Wextra -Wno-unused-parameter -I. \
   -lm -o /tmp/cairn_test_nohrm
 
 /tmp/cairn_test_nohrm
+
+echo "--- session music"
+gcc -std=gnu11 -O2 -Wall -Wextra -Wno-unused-parameter -I. \
+  test_music.c stubs.c ../../src/c/music.c -lm -o /tmp/cairn_test_music
+
+/tmp/cairn_test_music

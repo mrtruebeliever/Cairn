@@ -39,6 +39,8 @@ int16_t draw_wrapped(GContext *ctx, const char *text, GFont font, GRect r, GColo
   return used.h;
 }
 
+// The scenery below is the black-and-white one; in colour it is scene.c.
+#if !defined(PBL_COLOR)
 // Stone geometry: the bottom stone is the widest and each one above loses a
 // slice of width, so eight stones still fit inside max_w without overlapping.
 // Pitch of 11 px: nine stones (the maximum) stay inside 100 px of height, so a
@@ -188,6 +190,8 @@ void draw_cairn_underwater(GContext *ctx, GPoint base, int stones, int max_w,
   }
 }
 
+#endif
+
 void draw_trend_arrow(GContext *ctx, GPoint c, int dir, GColor color) {
   graphics_context_set_stroke_color(ctx, color);
   graphics_context_set_stroke_width(ctx, 2);
@@ -285,6 +289,7 @@ void draw_badge(GContext *ctx, GPoint center, int radius, int badge, bool unlock
   draw_emblem(ctx, center, radius - 5, badge, COL_BG);
 }
 
+#if !defined(PBL_COLOR)
 // ---------------------------------------------------------------------------
 // The tide
 // ---------------------------------------------------------------------------
@@ -434,6 +439,8 @@ void draw_shore(GContext *ctx, GRect b, int16_t y) {
   graphics_context_set_fill_color(ctx, COL_SAND);
   graphics_fill_rect(ctx, GRect(0, y, b.size.w, 4), 0, GCornerNone);
 }
+
+#endif
 
 // ---------------------------------------------------------------------------
 // Heart

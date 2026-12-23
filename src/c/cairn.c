@@ -20,6 +20,7 @@
 #include "result_window.h"
 #include "touch_nav.h"
 #include "i18n.h"
+#include "scene.h"
 #include "session.h"
 #include "settings.h"
 #include "sfx.h"
@@ -71,6 +72,9 @@ static void deinit(void) {
   health_service_events_unsubscribe();
   health_service_set_heart_rate_sample_period(0);
   backlight_release();
+#if defined(PBL_COLOR)
+  scene_close();
+#endif
 }
 
 int main(void) {

@@ -4,12 +4,14 @@
 #include "comms.h"
 #include "i18n.h"
 #include "result_window.h"
+#include "scene.h"
 #include "settings.h"
 #include "sfx.h"
 #include "stats.h"
 #include <string.h>
 
-#define TICK_MS      40    // ~25 fps; smooth enough for a slow-moving circle
+#define TICK_MS      PBL_IF_COLOR_ELSE(33, 50)   // a frame: 30 a second in colour
+#define MAX_STEP_MS  400   // a longer hiccup than this does not count as breathing
 #define HR_EVERY_MS  1000  // the sensor updates about once a second at best
 // The tide range is matched to the height of the scenery cairn below, so the
 // surface sweeps across the stack instead of hovering far above it: at high tide
@@ -21,7 +23,7 @@
 // Inset of the pause and stop panels; a round screen's sides curve away there.
 #define PANEL_X      PBL_IF_ROUND_ELSE(26, BY_SIZE(6, 3))
 #define PROGRESS_H   3     // session-progress bar along the top edge
-#define WAVE_SPEED   (TRIG_MAX_ANGLE / 90)    // wave drift per tick (~3.6 s/cycle)
+#define WAVE_MS      3600  // one turn of the surface wave
 #define SWELL_AMP    3     // px the whole level bobs, so holds are never dead still
 
 // Priming. Without an explicit sample-period request the watch picks its own
@@ -52,7 +54,8 @@ static uint32_t s_in_phase_ms;
 static Phase    s_phase;
 static bool     s_paused;
 static bool     s_confirm_stop;
-static int32_t  s_wave_phase;   // scrolls the surface wave
+static uint32_t s_scene_ms;     // runs the waves; stands still while paused
+static uint64_t s_last_ms;      // when the previous frame was
 static bool     s_priming;      // waiting for the first heart-rate reading
 static uint32_t s_prime_ms;
 static uint32_t s_settle_ms;    // time since the first reading arrived
@@ -193,8 +196,12 @@ static void begin_breathing(void) {
   cue_for_phase(PH_IN);
 }
 
-static uint8_t s_quiet_frame;
-#define QUIET_FRAME_EVERY 4
+static uint64_t now_ms(void) {
+  time_t s;
+  uint16_t ms;
+  time_ms(&s, &ms);
+  return (uint64_t)s * 1000 + ms;
+}
 
 static void stop_timer(void) {
   if (s_timer) {
@@ -209,6 +216,7 @@ static int16_t seg_avg(int seg) {
 
 static void finish_session(void) {
   stop_timer();
+  sfx_music_end();
   backlight_tint_reset();
   close_cycle();
   cue_session_done();
@@ -265,17 +273,23 @@ static void tick(void *data) {
   if (s_paused) return;
 
   s_timer = app_timer_register(TICK_MS, tick, NULL);
-  s_wave_phase += WAVE_SPEED;
-  s_beat_ms += TICK_MS;
+  // The breath follows the clock, not the number of frames: a frame that comes
+  // late makes the tide take a bigger step instead of making the breath longer.
+  uint64_t now = now_ms();
+  uint32_t step = now > s_last_ms ? (uint32_t)(now - s_last_ms) : 0;
+  if (step > MAX_STEP_MS) step = MAX_STEP_MS;
+  s_last_ms = now;
+  s_scene_ms += step;
+  s_beat_ms += step;
 
   if (s_priming) {
-    s_prime_ms += TICK_MS;
-    s_hr_accum_ms += TICK_MS;
+    s_prime_ms += step;
+    s_hr_accum_ms += step;
     if (s_hr_accum_ms >= HR_EVERY_MS) {
       s_hr_accum_ms = 0;
       sample_hr();
     }
-    if (s_hr_available) s_settle_ms += TICK_MS;
+    if (s_hr_available) s_settle_ms += step;
     // Start once we have a settled reading, or once waiting stops being worth it.
     if ((s_hr_available && s_settle_ms >= PRIME_SETTLE_MS) || s_prime_ms >= PRIME_MAX_MS) {
       begin_breathing();
@@ -284,25 +298,24 @@ static void tick(void *data) {
     return;
   }
 
-  s_elapsed_ms += TICK_MS;
-  s_in_phase_ms += TICK_MS;
+  s_elapsed_ms += step;
+  s_in_phase_ms += step;
 
-  s_hr_accum_ms += TICK_MS;
+  s_hr_accum_ms += step;
   if (s_hr_accum_ms >= HR_EVERY_MS) {
     s_hr_accum_ms = 0;
     sample_hr();
   }
 
   // Ended before the phase turns: a session that runs out on a phase boundary
-  // (every minute of Box) would otherwise cue one more inhale, and that sound
-  // still playing is what kept the result screen's bowl from being heard.
+  // (every minute of Box) would otherwise cue one more inhale.
   if (s_elapsed_ms >= s_total_ms) {
     finish_session();
     return;
   }
 
   if (s_in_phase_ms >= s_phase_ms[s_phase]) {
-    s_in_phase_ms = 0;
+    s_in_phase_ms -= s_phase_ms[s_phase];    // what is over belongs to the next
     Phase next = next_used_phase(s_phase);
     if (next <= s_phase) close_cycle();   // wrapped around: a full breath done
     s_phase = next;
@@ -310,75 +323,15 @@ static void tick(void *data) {
     if (g_set.bl_mode == BL_TIMED) backlight_touch();
   }
 
-  // While a breath sound plays (only with Breath sound on) the screen drops to
-  // every 4th frame and the light holds its colour, or the speaker runs dry and
-  // the sound stutters (sfx.h). It used to skip every frame instead, which left
-  // the tide standing still through each turn. Without the sound nothing is
-  // skipped at all.
-  if (sfx_phase_sounding()) {
-    if (++s_quiet_frame % QUIET_FRAME_EVERY) return;
-  } else {
-    s_quiet_frame = 0;
-    // The light breathes with the tide on screen.
-    backlight_tint_breath(breath_fullness());
-  }
+  sfx_music_poll(s_elapsed_ms);
+  // The light breathes with the tide on screen.
+  backlight_tint_breath(breath_fullness());
   layer_mark_dirty(s_lay);
 }
 
 // ---------------------------------------------------------------------------
 // Drawing
 // ---------------------------------------------------------------------------
-
-// The scene cairn never changes during a session, but its antialiased rounded
-// stones cost ~10 ms a frame on a Time 2 -- a quarter of the frame budget, and
-// a busy CPU is what makes the phase sounds stutter. So it is drawn once, the
-// pixels are copied out of the frame buffer, and every later frame blits them.
-// Colour only: a copy needs the 8-bit frame buffer layout. The copy waits a
-// second: while the window is still sliding in, the frame buffer holds the
-// screen it is replacing, and the first build of this copied the home screen's
-// text along with the stones.
-#define CAIRN_CAPTURE_FRAMES 25
-static GBitmap *s_cairn_bmp;
-static uint8_t s_cairn_frames;
-
-static GRect scene_cairn_rect(GPoint base) {
-  int16_t top = base.y - 2 - SCENE_STONES * 11 - 1;   // 11 = stone pitch (art.c)
-  return GRect(base.x - SCENE_W / 2 - 2, top, SCENE_W + 4, base.y + 2 - top);
-}
-
-#if defined(PBL_COLOR)
-static void capture_scene_cairn(GContext *ctx, GRect r) {
-  GBitmap *fb = graphics_capture_frame_buffer(ctx);
-  if (!fb) return;
-  GBitmap *bmp = gbitmap_create_blank(r.size, GBitmapFormat8Bit);
-  if (bmp) {
-    GPoint off = layer_get_frame(s_lay).origin;
-    uint8_t *dst = gbitmap_get_data(bmp);
-    uint16_t stride = gbitmap_get_bytes_per_row(bmp);
-    for (int16_t y = 0; y < r.size.h; y++) {
-      GBitmapDataRowInfo row = gbitmap_get_data_row_info(fb, off.y + r.origin.y + y);
-      for (int16_t x = 0; x < r.size.w; x++) {
-        int16_t fx = off.x + r.origin.x + x;
-        dst[y * stride + x] = (fx >= row.min_x && fx <= row.max_x) ? row.data[fx] : COL_BG.argb;
-      }
-    }
-  }
-  graphics_release_frame_buffer(ctx, fb);
-  s_cairn_bmp = bmp;
-}
-#endif
-
-static void draw_scene_cairn(GContext *ctx, GPoint base) {
-  GRect r = scene_cairn_rect(base);
-  if (s_cairn_bmp) {
-    graphics_draw_bitmap_in_rect(ctx, s_cairn_bmp, r);
-    return;
-  }
-  draw_cairn(ctx, base, SCENE_STONES, SCENE_W, g_stats.streak >= 7);
-#if defined(PBL_COLOR)
-  if (++s_cairn_frames >= CAIRN_CAPTURE_FRAMES) capture_scene_cairn(ctx, r);
-#endif
-}
 
 // Sine ease-in-out over 0..1000, so the tide glides rather than jerks at the
 // phase boundaries.
@@ -401,14 +354,47 @@ static int32_t breath_fullness(void) {
   }
 }
 
-// Where the water surface sits right now. Breathing in raises it (smaller y),
-// breathing out lets it recede and uncovers the cairn again. On top of the breath
-// the whole level rides a slow swell, so a hold looks like calm water rather than
-// a frozen frame.
-static int16_t current_surface_y(void) {
-  const int16_t range = WATER_LO - WATER_HI;
-  int16_t y = WATER_LO - (int16_t)(range * breath_fullness() / 1000);
-  return y + (int16_t)(sin_lookup(s_wave_phase / 3) * SWELL_AMP / TRIG_MAX_RATIO);
+// Where the water surface sits right now, in 1/256 px so that a slow breath
+// moves it evenly. Breathing in raises it (smaller y), breathing out lets it
+// recede and uncovers the cairn again. On top of the breath the whole level
+// rides a slow swell, so a hold looks like calm water rather than a frozen
+// frame.
+static int32_t surface_level(void) {
+  const int32_t range = WATER_LO - WATER_HI;
+  int32_t swell = sin_lookup((int32_t)((uint64_t)s_scene_ms * TRIG_MAX_ANGLE / (3 * WAVE_MS) & 0xFFFF));
+  return WATER_LO * 256 - range * 256 * breath_fullness() / 1000 + swell * SWELL_AMP * 256 / TRIG_MAX_RATIO;
+}
+
+// The shore, the cairn standing on it, and the tide over both.
+// A fixed-height cairn, not the streak one: this is scenery whose only job is
+// to give the water something to uncover, and a one-stone stack (a first-day
+// streak) would stay submerged for all but the last moment of every exhale.
+// The real, growing cairn lives on Home and the result screen.
+// The water is not opaque: the drowned stones stay readable through it instead
+// of being swallowed on every inhale.
+static void draw_scene(GContext *ctx, GRect b) {
+  graphics_context_set_fill_color(ctx, COL_BG);
+  graphics_fill_rect(ctx, b, 0, GCornerNone);
+#if defined(PBL_COLOR)
+  // The scene is painted in screen rows; on a round watch the layer starts lower.
+  // While the watch looks for a pulse the beach is empty, behind the text.
+  const int16_t top = layer_get_frame(s_lay).origin.y;
+  const SceneSpec spec = {
+    .shore = top + WATER_LO, .cx = b.size.w / 2, .stones = s_priming ? 0 : SCENE_STONES,
+    .glow = g_stats.streak >= 7, .beach = true,
+  };
+  int32_t level = s_priming ? (WATER_LO + 4) * 256 : surface_level();
+  scene_draw_tide(ctx, &spec, level + top * 256, s_scene_ms);
+#else
+  if (s_priming) return;
+  int16_t surface = surface_level() >> 8;
+  int32_t wave = (int32_t)((uint64_t)s_scene_ms * TRIG_MAX_ANGLE / WAVE_MS);
+  draw_shore(ctx, b, WATER_LO);
+  draw_cairn(ctx, GPoint(b.size.w / 2, WATER_LO), SCENE_STONES, SCENE_W, g_stats.streak >= 7);
+  draw_tide(ctx, b, surface, wave, b.size.h);
+  draw_cairn_underwater(ctx, GPoint(b.size.w / 2, WATER_LO), SCENE_STONES, SCENE_W,
+                        g_stats.streak >= 7, tide_flat_y(surface));
+#endif
 }
 
 static GColor phase_color(void) {
@@ -481,7 +467,7 @@ static void draw_priming(GContext *ctx, GRect b) {
                  BY_SIZE(GRect(10, 138, b.size.w - 20, 60), GRect(6, 100, b.size.w - 12, 48)),
                  COL_DIM);
   }
-  draw_center(ctx, S(S_HR_SKIP), f14, BY_SIZE(202, 148), 20, b, COL_DIM);
+  draw_center(ctx, S(S_HR_SKIP), f14, BY_SIZE(202, 148), 20, b, COL_TEXT);
 }
 
 #if defined(PBL_ROUND)
@@ -512,8 +498,7 @@ static void session_update(Layer *layer, GContext *ctx) {
   GFont f24b = fonts_get_system_font(FONT_KEY_GOTHIC_24_BOLD);
   GFont f28b = fonts_get_system_font(FONT_KEY_GOTHIC_28_BOLD);
 
-  graphics_context_set_fill_color(ctx, COL_BG);
-  graphics_fill_rect(ctx, b, 0, GCornerNone);
+  draw_scene(ctx, b);
 
   if (s_priming) {
     draw_priming(ctx, b);
@@ -544,22 +529,6 @@ static void session_update(Layer *layer, GContext *ctx) {
   uint32_t rem_s = (s_total_ms > s_elapsed_ms ? s_total_ms - s_elapsed_ms : 0) / 1000;
   snprintf(buf, sizeof(buf), "%d:%02d", (int)(rem_s / 60), (int)(rem_s % 60));
   draw_center(ctx, buf, BY_SIZE(f18b, f14), BY_SIZE(62, 44), BY_SIZE(22, 18), b, COL_DIM);
-
-  // The shore, the cairn standing on it, and then the tide painted over both —
-  // that ordering is what submerges the stones as the level rises.
-  // A fixed-height cairn, not the streak one: this is scenery whose only job is
-  // to give the water something to uncover, and a one-stone stack (a first-day
-  // streak) would stay submerged for all but the last moment of every exhale.
-  // The real, growing cairn lives on Home and the result screen.
-  // The water is not opaque: after the tide, the drowned stones come back in a
-  // washed-out tint, so the cairn stays readable through the water instead of
-  // being swallowed on every inhale.
-  int16_t surface = current_surface_y();
-  draw_shore(ctx, b, WATER_LO);
-  draw_scene_cairn(ctx, GPoint(b.size.w / 2, WATER_LO));
-  draw_tide(ctx, b, surface, s_wave_phase, b.size.h);
-  draw_cairn_underwater(ctx, GPoint(b.size.w / 2, WATER_LO), SCENE_STONES, SCENE_W,
-                        g_stats.streak >= 7, tide_flat_y(surface));
 
   // Live heart rate, drawn after the tide. Shown even before the first reading
   // lands, as an outline heart and a question mark, so the user can see it is
@@ -605,7 +574,9 @@ static void set_paused(bool paused) {
   if (paused) {
     stop_timer();
     backlight_tint_reset();
+    sfx_music_stop();
   } else if (!s_timer) {
+    s_last_ms = now_ms();
     s_timer = app_timer_register(TICK_MS, tick, NULL);
   }
   layer_mark_dirty(s_lay);
@@ -652,7 +623,6 @@ static void focus_handler(bool in_focus) {
 }
 
 static void sess_load(Window *window) {
-  sfx_phase_prepare();
   Layer *root = window_get_root_layer(window);
   s_lay = layer_create(screen_frame(root, true));
   layer_set_update_proc(s_lay, session_update);
@@ -666,11 +636,7 @@ static void sess_load(Window *window) {
 
 static void sess_unload(Window *window) {
   stop_timer();
-  if (s_cairn_bmp) {
-    gbitmap_destroy(s_cairn_bmp);
-    s_cairn_bmp = NULL;
-  }
-  s_cairn_frames = 0;
+  sfx_music_end();
   backlight_tint_reset();
   app_focus_service_unsubscribe();
   layer_destroy(s_lay);
@@ -712,7 +678,8 @@ void session_window_push(void) {
   s_phase = PH_IN;
   s_paused = false;
   s_confirm_stop = false;
-  s_wave_phase = 0;
+  s_scene_ms = 0;
+  s_last_ms = now_ms();
   s_beat_ms = 0;
   s_prime_ms = 0;
   s_settle_ms = 0;
@@ -736,7 +703,9 @@ void session_window_push(void) {
   window_set_window_handlers(s_win, (WindowHandlers){
     .load = sess_load, .unload = sess_unload,
   });
-  window_stack_push(s_win, true);
+  // No slide: the scene goes straight into the frame buffer, which would put it
+  // over the screen that is still leaving.
+  window_stack_push(s_win, false);
 
   health_service_events_subscribe(health_handler, NULL);
   app_focus_service_subscribe(focus_handler);
@@ -750,6 +719,7 @@ void session_window_push(void) {
   // Skipped entirely where a reading can never arrive (emulator) or where the
   // user has turned the heart rate off.
   s_priming = g_set.show_hr && hr_accessible() && !s_hr_available;
+  sfx_music_start(s_phase_ms, s_total_ms);
   if (!s_priming) cue_for_phase(PH_IN);
   s_timer = app_timer_register(TICK_MS, tick, NULL);
 }
