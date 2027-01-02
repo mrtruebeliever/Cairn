@@ -20,6 +20,10 @@
       "health",
       "configurable"
     ],
+    "images": {
+      "screenshot": "https://raw.githubusercontent.com/mrtruebeliever/Cairn/main/store/screenshots/emery_01-home.png",
+      "list": "https://raw.githubusercontent.com/mrtruebeliever/Cairn/main/store/icon-144.png"
+    },
     "targetPlatforms": [
       "emery",
       "gabbro",
